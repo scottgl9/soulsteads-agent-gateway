@@ -195,7 +195,7 @@ def exercise(admin_port, agent_port, ca, allowed, denied, alternate_leaf):
     try:
         try:
             no_cert.request("tools/list", {})
-        except (ssl.SSLError, ConnectionResetError):
+        except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
             pass
         else:
             raise AssertionError("Gateway accepted a connection without a client certificate")
@@ -420,6 +420,9 @@ def provision_browser_access(admin_port, agent_port, ca, bootstrap_key, allowed,
             try:
                 expect(client.request("tools/list", {})[0] == 401,
                        "eligible certificate had browser tools before explicit approval")
+                # Authorization can reject before consuming the body. The server
+                # may then retire this HTTP/1 connection after sending the 401.
+                client.connection.close()
                 status, pending = exchange(client.connection, "/v1/browser/access", {"site_id": "fixture"})
                 expect(status == 201 and pending["state"] == "pending" and pending["fingerprint"] == leaf[2],
                        "could not create a pending request for the authenticated certificate")
@@ -427,6 +430,7 @@ def provision_browser_access(admin_port, agent_port, ca, bootstrap_key, allowed,
                 path = "/v1/browser/access/" + leaf[2]
                 decision = {"revision": pending["revision"], "decision": "approve"}
                 expect(exchange(with_owner, path, decision)[0] == 401, "approval did not require an owner")
+                with_owner.close()
                 status, grant = exchange(with_owner, path, decision, setup["token"])
                 expect(status == 200 and grant["state"] == "active", "owner could not approve browser access")
                 expect(exchange(with_owner, path, decision, setup["token"])[0] == 409,
@@ -453,6 +457,8 @@ def exercise_revocation(admin_port, agent_port, ca, leaf, token, revision):
         snapshot = {"name": "snapshot", "arguments": {"browser_id": old}}
         expect(client.request("tools/call", snapshot)[0] == 401 and client.connection.sock is conn,
                "revocation did not deny an existing browser handle on the same TLS connection")
+        # The same-connection check is complete. Request a fresh grant over new TLS.
+        client.connection.close()
         status, pending = exchange(client.connection, "/v1/browser/access", {"site_id": "fixture"})
         expect(status == 201 and pending["state"] == "pending", "fresh request after revocation failed")
         status, active = exchange(admin, path, {"decision": "approve", "revision": pending["revision"]}, token)
