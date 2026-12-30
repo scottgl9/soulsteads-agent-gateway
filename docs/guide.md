@@ -16,7 +16,7 @@ Use the Gateway to authorize named external operations, not to expose credential
 
 ## Connections and reference
 
-- [Private fixed-site browser worker](../browser-worker/README.md)
+- [Private browser worker](../browser-worker/README.md)
 - [Audit export, retention and alerts](audit-operations.md)
 - [Bitwarden credential plugin](bitwarden-plugin.md)
 - [Gateway Browser preview](browser.md)

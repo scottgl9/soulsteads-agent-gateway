@@ -57,6 +57,7 @@ struct Entry {
     fingerprint: String,
     workload: String,
     site_id: String,
+    scope: String,
     state: String,
     revision: i64,
     expires_at: i64,
@@ -64,10 +65,12 @@ struct Entry {
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     let pin: Fingerprint = row.get(0)?;
+    let scope: String = row.get(2)?;
     Ok(Entry {
         fingerprint: format_pin(&pin),
         workload: row.get(1)?,
-        site_id: row.get(2)?,
+        site_id: scope.split('@').next().unwrap_or_default().to_owned(),
+        scope,
         state: row.get(3)?,
         revision: row.get(4)?,
         expires_at: row.get(5)?,
@@ -100,7 +103,7 @@ pub(crate) fn require(
     fetch(&db, &identity.fingerprint())?
         .filter(|entry| {
             entry.workload == identity.agent.as_ref()
-                && entry.site_id == site_id
+                && entry.scope == site_id
                 && entry.state == "active"
                 && entry.expires_at > current
         })
@@ -141,7 +144,8 @@ async fn request_access(
     let result = async {
         let requested: Requested = input(request).await?;
         let workload = identity.agent.as_ref();
-        if config.site_for(workload) != Some(requested.site_id.as_str()) {
+        let scope = config.site_for(workload).ok_or(StatusCode::FORBIDDEN)?;
+        if scope.split('@').next() != Some(requested.site_id.as_str()) {
             return Err(StatusCode::FORBIDDEN);
         }
         let _gate = app.browser_access_gate.write().await;
@@ -156,7 +160,7 @@ async fn request_access(
         let previous = fetch(&tx, &pin)?;
         let current = now()?;
         if let Some(entry) = previous.as_ref().filter(|entry| entry.state != "revoked" && entry.expires_at > current) {
-            if entry.workload != workload || entry.site_id != requested.site_id {
+            if entry.workload != workload || entry.scope != scope {
                 return Err(StatusCode::CONFLICT);
             }
             return Ok(receipt(fetch(&tx, &pin)?.ok_or(UNAVAILABLE)?, StatusCode::OK));
@@ -169,7 +173,7 @@ async fn request_access(
         tx.execute("INSERT INTO browser_access VALUES(?1,?2,?3,'pending',?4,?5)
             ON CONFLICT(fingerprint) DO UPDATE SET workload=excluded.workload, site_id=excluded.site_id,
             state=excluded.state,revision=excluded.revision,expires_at=excluded.expires_at",
-            params![pin.as_slice(), workload, requested.site_id, revision, current + PENDING_SECONDS],
+            params![pin.as_slice(), workload, scope, revision, current + PENDING_SECONDS],
         ).map_err(|_| UNAVAILABLE)?;
         let entry = fetch(&tx, &pin)?.ok_or(UNAVAILABLE)?;
         tx.commit().map_err(|_| UNAVAILABLE)?;
@@ -236,7 +240,12 @@ async fn decide(State(app): State<App>, Path(raw): Path<String>, request: Reques
                 if crate::operations::held_db(&tx)? {
                     return Err(UNAVAILABLE);
                 }
-                if !app.agents.contains_key(&entry.workload)
+                if app
+                    .browser_policies
+                    .get()
+                    .and_then(|p| p[&entry.workload]["scope"].as_str())
+                    != Some(&entry.scope)
+                    || !app.agents.contains_key(&entry.workload)
                     || crate::governance::suspended(&tx, "workload", &entry.workload)?
                 {
                     return Err(StatusCode::FORBIDDEN);
@@ -269,8 +278,24 @@ pub(crate) fn workload_routes(config: Arc<BrowserConfig>) -> Router<App> {
         .layer(Extension(config))
 }
 
+async fn policies(State(app): State<App>, headers: axum::http::HeaderMap) -> Response {
+    if let Err(status) = app.authorize_provider_owner(&headers) {
+        return error_response(status);
+    }
+    no_store(
+        Json(
+            app.browser_policies
+                .get()
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({})),
+        )
+        .into_response(),
+    )
+}
+
 pub(crate) fn owner_routes() -> Router<App> {
     Router::new()
+        .route("/v1/browser/policies", get(policies))
         .route("/v1/browser/access", get(list))
         .route("/v1/browser/access/{fingerprint}", post(decide))
 }

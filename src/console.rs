@@ -319,6 +319,15 @@ pub(crate) fn routes() -> Router<App> {
             }),
         )
         .route(
+            "/console/browsers.js",
+            get(|| async {
+                asset(
+                    include_str!("console/browsers.js"),
+                    "text/javascript; charset=utf-8",
+                )
+            }),
+        )
+        .route(
             "/console/enrollment.js",
             get(|| async {
                 asset(

@@ -24,9 +24,10 @@ pub(crate) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(de).map(Some)
 }
 
+#[derive(serde::Serialize)]
 pub(crate) struct Contract(UniqueMap<Field>);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(untagged)]
 enum Field {
     Enum(Vec<Value>),
@@ -34,19 +35,19 @@ enum Field {
     Array(ArrayField),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct ObjectField {
     object: UniqueMap<Field>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct ArrayField {
     array: Items,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Items {
     items: Box<Field>,
@@ -179,6 +180,7 @@ impl Contract {
     }
 }
 
+#[derive(serde::Serialize)]
 struct UniqueMap<T>(BTreeMap<String, T>);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniqueMap<T> {

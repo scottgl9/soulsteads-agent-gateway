@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 
 const MAX_BODY = 25 * 1024;
+const MAX_HTML = 256 * 1024;
 const MAX_RESPONSE = 32 * 1024;
 const MAX_TEXT = 8 * 1024;
 const MAX_REFS = 80;
@@ -35,10 +36,12 @@ function capPayload(payload) {
   return { ...payload, text, refs };
 }
 
-export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOCKET, startUrl = process.env.BROWSER_START_URL } = {}) {
-  if (!socketPath || !startUrl) throw new Error('worker configuration missing');
+export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOCKET, startUrl = process.env.BROWSER_START_URL, personal = process.env.BROWSER_PERSONAL === '1' } = {}) {
+  if (!socketPath || personal === Boolean(startUrl)) throw new Error('worker configuration missing');
   socketPath = resolve(socketPath);
-  const { href: fixedUrl, origin } = validateStartUrl(startUrl);
+  const { href: fixedUrl, origin } = personal ? {} : validateStartUrl(startUrl);
+  const maxBody = personal ? 6 * MAX_HTML + 4096 : MAX_BODY;
+  let documentBase = null;
   const parent = dirname(socketPath);
   const dir = await lstat(parent);
   if (!dir.isDirectory() || dir.isSymbolicLink() || (uid !== undefined && dir.uid !== uid) || (dir.mode & 0o077)) throw new Error('socket directory must be owner-private');
@@ -49,6 +52,7 @@ export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOC
   const ownedSocket = { dev: null, ino: null };
   const dispose = async () => {
     generation++;
+    documentBase = null;
     for (const entry of refs.values()) await entry.handle.dispose().catch(() => {});
     refs.clear();
     const b = browser; browser = null; context = null; page = null;
@@ -95,7 +99,14 @@ export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOC
     const thisGeneration = generation;
     browser = await chromium.launch({ headless: true, chromiumSandbox: true, executablePath: process.env.BROWSER_CHROMIUM_PATH || undefined,
       timeout: 15000, args: ['--disable-background-networking', '--disable-component-update', '--no-first-run'] });
-    context = await browser.newContext({ acceptDownloads: false, serviceWorkers: 'block', ignoreHTTPSErrors: false });
+    context = await browser.newContext({
+      acceptDownloads: false, serviceWorkers: 'block', ignoreHTTPSErrors: false,
+      offline: personal, javaScriptEnabled: !personal,
+    });
+    if (personal) {
+      await context.route('**/*', route => route.abort('blockedbyclient'));
+      await context.routeWebSocket('**/*', socket => socket.close());
+    }
     page = await context.newPage();
     page.setDefaultTimeout(2000); page.setDefaultNavigationTimeout(8000);
     const monitor = (p) => {
@@ -111,6 +122,7 @@ export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOC
     };
     monitor(page);
     context.on('page', popup => { if (popup !== page) void popup.close().then(dispose).catch(dispose); });
+    if (personal) return { text: '', refs: [] };
     await page.route('**/*', async route => {
       const req = route.request();
       let allowed = false;
@@ -130,7 +142,21 @@ export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOC
 
   const perform = async body => {
     if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.op !== 'string') throw Object.assign(new Error('invalid request'), { status: 400 });
-    if (body.op === 'open') { if (Object.keys(body).length !== 1) throw Object.assign(new Error('invalid request'), { status: 400 }); return open(); }
+    if (personal && body.op === 'render') {
+      if (Object.keys(body).length !== 3 || typeof body.html !== 'string' || typeof body.base !== 'string'
+          || Buffer.byteLength(body.html) > MAX_HTML) throw Object.assign(new Error('invalid document'), { status: 400 });
+      if (!page || page.isClosed()) throw Object.assign(new Error('no open page'), { status: 409 });
+      documentBase = validateStartUrl(body.base).href;
+      generation++;
+      // No remote navigation. Apply restrictions before parsing any page content.
+      const policy = "default-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'";
+      const prefix = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}">`;
+      try {
+        await page.setContent(prefix + body.html, { waitUntil: 'domcontentloaded' });
+        return await snapshot();
+      } catch (error) { await dispose(); throw error; }
+    }
+    if (body.op === (personal ? 'open_personal' : 'open')) { if (Object.keys(body).length !== 1) throw Object.assign(new Error('invalid request'), { status: 400 }); return open(); }
     if (body.op === 'close') { if (Object.keys(body).length !== 1) throw Object.assign(new Error('invalid request'), { status: 400 }); await dispose(); return { closed: true }; }
     if (body.op === 'snapshot') { if (Object.keys(body).length !== 1) throw Object.assign(new Error('invalid request'), { status: 400 }); return snapshot(); }
     if (!['click', 'type'].includes(body.op) || Object.keys(body).some(k => !['op', 'ref', ...(body.op === 'type' ? ['text'] : [])].includes(k)) || typeof body.ref !== 'string' || (body.op === 'type' && (typeof body.text !== 'string' || Buffer.byteLength(body.text, 'utf8') > 4096))) throw Object.assign(new Error('invalid request'), { status: 400 });
@@ -156,6 +182,16 @@ export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOC
     if (!box || Math.abs(box.x - entry.box.x) > 1 || Math.abs(box.y - entry.box.y) > 1 || Math.abs(box.width - entry.box.width) > 1 || Math.abs(box.height - entry.box.height) > 1) {
       refs.delete(body.ref); await entry.handle.dispose().catch(() => {}); throw Object.assign(new Error('stale or moved ref'), { status: 409 });
     }
+    if (personal && body.op === 'click' && await entry.handle.evaluate(el =>
+      el.form && ['submit', 'image'].includes(el.type))) {
+      throw Object.assign(new Error('form submission disabled'), { status: 409 });
+    }
+    if (personal && body.op === 'click' && current.tag === 'a') {
+      const href = await entry.handle.getAttribute('href');
+      if (!href || !documentBase) throw Object.assign(new Error('invalid link'), { status: 409 });
+      // Gateway compares this suggestion with its own approved page URLs.
+      return { link: new URL(href, documentBase).href };
+    }
     try {
       if (body.op === 'click') await entry.handle.click({ timeout: 1500 });
       else await entry.handle.fill(body.text, { timeout: 1500 });
@@ -169,7 +205,7 @@ export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOC
       res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"request rejected"}'); return;
     }
     let bytes = 0, chunks = [];
-    req.on('data', chunk => { bytes += chunk.length; if (bytes > MAX_BODY) { res.writeHead(413, { 'content-type': 'application/json' }).end('{"error":"request too large"}'); req.destroy(); } else chunks.push(chunk); });
+    req.on('data', chunk => { bytes += chunk.length; if (bytes > maxBody) { res.writeHead(413, { 'content-type': 'application/json' }).end('{"error":"request too large"}'); req.destroy(); } else chunks.push(chunk); });
     req.on('end', () => {
       if (res.writableEnded) return;
       let body; try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":"invalid request"}'); return; }

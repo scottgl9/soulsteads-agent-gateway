@@ -30,7 +30,7 @@ pub(crate) struct Config {
     #[serde(default)]
     oauth_providers: HashMap<String, crate::oauth::Config>,
     #[serde(default)]
-    domains: DomainPolicy,
+    pub(crate) domains: DomainPolicy,
     decision_model: Option<ModelConfig>,
     routes: HashMap<String, RouteConfig>,
     agents: HashMap<String, HashSet<String>>,
@@ -158,9 +158,9 @@ enum ApprovalMode {
     Off,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DomainPolicy {
+pub(crate) struct DomainPolicy {
     #[serde(default, deserialize_with = "read_allowlist")]
     allow: Option<Vec<DomainPattern>>,
     #[serde(default)]
@@ -174,7 +174,7 @@ fn read_allowlist<'de, D: serde::Deserializer<'de>>(
     Vec::deserialize(de).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(try_from = "String")]
 struct DomainPattern {
     name: String,
@@ -219,7 +219,7 @@ impl DomainPattern {
 }
 
 impl DomainPolicy {
-    fn permits(&self, url: &Url) -> bool {
+    pub(crate) fn permits(&self, url: &Url) -> bool {
         let Some(url::Host::Domain(host)) = url.host() else {
             return false;
         };

@@ -202,6 +202,45 @@ async function stopGateway(process) {
     await page.mouse.move(2, 2);
     await page.screenshot({path:join(artifacts, 'console-desktop.png')});
 
+    await nav(page, 'Agent browsers');
+    await page.getByText('No browser access requests.').waitFor();
+    const grant = {workload:'browser-worker', fingerprint:'ac'.repeat(32), site_id:'research',
+      scope:'research@fixture', revision:1, state:'pending', expires_at:Math.floor(Date.now()/1000)+900};
+    await page.route('**/v1/browser/policies', route => route.fulfill({json:{'browser-worker':{
+      site_id:'research', scope:grant.scope, mode:'personal', pages:{guide:'https://docs.example.com/guide'}, follow:{articles:'https://docs.example.com/articles/'},
+      search:{url:'https://docs.example.com/search', parameter:'q', query_pattern:'release notes|roadmap'},
+      publish:{announce:{destination:'https://news.example.com/updates', request:{message:['Released']}}},
+      autofill:{status:{destination:'https://docs.example.com/status'}}
+    }}}));
+    await page.route('**/v1/browser/access', route => route.fulfill({json:[grant]}));
+    await page.route('**/v1/browser/access/*', route => {
+      const {decision, revision} = route.request().postDataJSON();
+      assert.equal(revision,grant.revision++);
+      assert.equal(route.request().url(), admin + '/v1/browser/access/' + grant.fingerprint);
+      grant.state = decision === 'approve' ? 'active' : 'revoked';
+      return route.fulfill({json:grant});
+    });
+    await page.locator('#browser-refresh').click();
+    await page.getByText('Review request',{exact:true}).click();
+    const approveBrowser = page.getByRole('button',{name:'Approve for 1 hour'});
+    assert(await approveBrowser.isDisabled());
+    await page.locator('#browser-grants').getByText('{"message":["Released"]}').waitFor();
+    await axe(page, 'browser access review');
+    await page.screenshot({path:join(artifacts, 'console-browsers.png'), fullPage:true});
+    await page.setViewportSize({width:360,height:800});
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.getByLabel(/I verified the certificate/).check();
+    await approveBrowser.click();
+    await waitStatus(page, 'browser-status', 'Access approved');
+    await page.getByText('View access',{exact:true}).click();
+    confirm(page);
+    await page.getByRole('button',{name:'Revoke access',exact:true}).click();
+    await waitStatus(page, 'browser-status', 'Access removed');
+    await page.setViewportSize({width:1365,height:900});
+    await page.unroute('**/v1/browser/policies');
+    await page.unroute('**/v1/browser/access');
+    await page.unroute('**/v1/browser/access/*');
+
     await nav(page, 'Workload keys');
     await page.getByLabel(/update/).check();
     await page.getByRole('button',{name:'Issue key'}).click();
@@ -372,6 +411,7 @@ async function stopGateway(process) {
       await signIn(previous);
       await reviewer.getByText('fixture-reviewer · operator', {exact:true}).waitFor();
       await changeControl.click();
+      assert(await reviewer.locator('[data-section=browsers]').isHidden());
       const dialog = reviewer.getByRole('dialog', {name:'Change password'});
       await dialog.getByText(/ends all your Gateway sessions/).waitFor();
       await axe(reviewer, '320px change password dialog');

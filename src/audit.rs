@@ -77,7 +77,8 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
-    pub(crate) async fn begin_browser_read(
+    pub(crate) async fn begin_browser(
+        action: &'static str,
         app: &App,
         identity: &crate::agent_tls::Identity,
         route: &str,
@@ -90,7 +91,7 @@ impl Journal {
             .clone();
         let record = Record {
             actor: format!("workload/{}", identity.agent),
-            action: "browser.signed_in_read".into(),
+            action: action.into(),
             resource: route.to_owned(),
             request_id: crate::random::<16>()?,
             version: Some(format!("browser_grant={revision}")),
@@ -99,7 +100,7 @@ impl Journal {
         Ok(Self { store, record })
     }
 
-    pub(crate) async fn finish_browser_read(&self, status: StatusCode) -> Result<(), StatusCode> {
+    pub(crate) async fn finish_browser(&self, status: StatusCode) -> Result<(), StatusCode> {
         append(self.store.clone(), self.record.clone(), status.as_u16()).await
     }
 

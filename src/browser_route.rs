@@ -1,4 +1,4 @@
-//! The signed-in tool uses the regular Gateway forwarding path. Login material
+//! Browser reads and publications use the regular Gateway forwarding path. Login material
 //! stays in the route's vault form broker; neither Chromium nor MCP gets it.
 use crate::{
     App, Fingerprint, Issue, agent_tls::Identity, audit::Journal, data_policy, fingerprint,
@@ -21,6 +21,12 @@ pub(crate) struct Permit {
 }
 
 impl Permit {
+    pub(crate) fn new(site_id: &str, revision: i64) -> Self {
+        Self {
+            site_id: site_id.to_owned(),
+            revision,
+        }
+    }
     pub(crate) fn require(&self, app: &App, identity: Option<&Identity>) -> Result<(), StatusCode> {
         let identity = identity.ok_or(StatusCode::UNAUTHORIZED)?;
         let _identity = identity.hold(&identity.agent)?;
@@ -50,16 +56,19 @@ pub(crate) async fn execute(
     route: &str,
     site_id: &str,
     revision: i64,
+    publication: Option<(&str, Value)>,
 ) -> Result<Value, StatusCode> {
-    let permit = Permit {
-        site_id: site_id.to_owned(),
-        revision,
-    };
+    let permit = Permit::new(site_id, revision);
     permit.require(app, Some(identity))?;
     if app.mode(&identity.agent, route) != crate::policy::Mode::Auto {
         return Err(StatusCode::FORBIDDEN);
     }
-    let journal = Journal::begin_browser_read(app, identity, route, revision).await?;
+    let action = if publication.is_some() {
+        "browser.publish"
+    } else {
+        "browser.signed_in_read"
+    };
+    let journal = Journal::begin_browser(action, app, identity, route, revision).await?;
     let result = tokio::time::timeout(BUDGET, async {
         let issued = crate::mint_grant(
             app,
@@ -78,14 +87,24 @@ pub(crate) async fn execute(
         let mut authorization =
             HeaderValue::from_str(&format!("Bearer {}", issued.key)).map_err(|_| UNAVAILABLE)?;
         authorization.set_sensitive(true);
-        let request = Request::builder()
-            .method(Method::GET)
+        let builder = Request::builder();
+        let (builder, body) = match publication {
+            Some((id, payload)) => (
+                builder
+                    .method(Method::POST)
+                    .header(crate::operations::HEADER, id)
+                    .header(header::CONTENT_TYPE, "application/json"),
+                Body::from(serde_json::to_vec(&payload).map_err(|_| StatusCode::BAD_REQUEST)?),
+            ),
+            None => (builder.method(Method::GET), Body::empty()),
+        };
+        let request = builder
             .uri("/")
             .header(header::AUTHORIZATION, authorization)
             .extension(identity.clone())
             .extension(journal.clone())
             .extension(permit.clone())
-            .body(Body::empty())
+            .body(body)
             .map_err(|_| UNAVAILABLE)?;
         let response = crate::forward(app, route, request).await?;
         if !response.status().is_success() || !crate::is_json(response.headers()) {
@@ -99,7 +118,7 @@ pub(crate) async fn execute(
     .await
     .unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT));
     journal
-        .finish_browser_read(result.as_ref().err().copied().unwrap_or(StatusCode::OK))
+        .finish_browser(result.as_ref().err().copied().unwrap_or(StatusCode::OK))
         .await?;
     result
 }

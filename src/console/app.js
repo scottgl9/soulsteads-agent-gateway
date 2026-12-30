@@ -499,6 +499,7 @@ function lock(showNotice = true) {
   $('policy-history').hidden = true;
   resetDecisionSettings();
   resetWorkloadEnrollments();
+  resetBrowsers();
   $('audit-next').hidden = true;
   auditCursor = null;
   auditGeneration++;
@@ -537,7 +538,7 @@ async function connectConsole(context) {
     for (const link of links) {
       const id = link.dataset.section;
       link.hidden = (id === 'receipts' && !['owner','operator'].includes(context.role)) || (['approvals', 'keys'].includes(id) && context.role === 'viewer')
-        || (['user-admin', 'providers', 'connections', 'audit', 'decision-admin'].includes(id) && context.role !== 'owner')
+        || (['user-admin', 'providers', 'connections', 'audit', 'decision-admin', 'browsers'].includes(id) && context.role !== 'owner')
         || (id === 'rules-admin' && !context.role);
     }
     for (const group of $('console-nav').querySelectorAll('.nav-group')) {
@@ -565,7 +566,7 @@ async function connectConsole(context) {
         ['users', loadUsers], ['rules-status', loadRules], ['provider-status', loadProviders],
         ['audit-status', loadAudit], ['connection-status', loadConnectedAccounts],
         ['decision-status', loadDecisionSettings], ['autofill-status', loadAutofill],
-        ['enrollment-status', loadWorkloadEnrollments], ['receipts-status', loadReceipts]
+        ['browser-status', loadBrowsers], ['enrollment-status', loadWorkloadEnrollments], ['receipts-status', loadReceipts]
       ];
       for (const [status, load] of loaders) {
         load(context).then(() => {

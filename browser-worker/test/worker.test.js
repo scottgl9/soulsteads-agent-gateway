@@ -34,7 +34,7 @@ before(async () => {
   startUrl = `https://localhost:${site.address().port}/`;
   socketPath = join(scratch, 'control.sock');
   mkdirSync(join(scratch, 't'), { mode: 0o700 });
-  worker = spawn(process.execPath, [join(here, '..', 'src', 'worker.js')], { cwd: scratch, env: { ...process.env, HOME: scratch, TMPDIR: '/proc/self/cwd/t', BROWSER_CHROMIUM_PATH: '/usr/sbin/chromium', BROWSER_WORKER_SOCKET: socketPath, BROWSER_START_URL: startUrl, NODE_EXTRA_CA_CERTS: caFile }, stdio: ['ignore', 'pipe', 'pipe'] });
+  worker = spawn(process.execPath, [join(here, '..', 'src', 'worker.js')], { cwd: scratch, env: { ...process.env, HOME: scratch, TMPDIR: '/proc/self/cwd/t', BROWSER_CHROMIUM_PATH: process.env.BROWSER_CHROMIUM_PATH || '/usr/sbin/chromium', BROWSER_WORKER_SOCKET: socketPath, BROWSER_START_URL: startUrl, NODE_EXTRA_CA_CERTS: caFile }, stdio: ['ignore', 'pipe', 'pipe'] });
   worker.stdout.on('data', b => { out += b.toString(); });
   worker.stderr.on('data', b => { out += b.toString(); });
   for (let i = 0; i < 100; i++) {
@@ -51,9 +51,9 @@ after(async () => {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
 
-function call(body) {
+function call(body, path = socketPath) {
   return new Promise((resolve, reject) => {
-    const req = request({ socketPath, method: 'POST', path: '/v1/control', headers: { 'content-type': 'application/json' } }, res => {
+    const req = request({ socketPath: path, method: 'POST', path: '/v1/control', headers: { 'content-type': 'application/json' } }, res => {
       let data = ''; res.setEncoding('utf8'); res.on('data', x => data += x); res.on('end', () => {
         let parsed; try { parsed = JSON.parse(data); } catch { return reject(new Error(`invalid JSON status ${res.statusCode}`)); }
         if (res.statusCode < 200 || res.statusCode >= 300) return reject(Object.assign(new Error(parsed.error || 'request failed'), { status: res.statusCode }));
@@ -158,4 +158,40 @@ test('accepts a gateway-sized JSON body after maximum JSON escaping', async () =
   const body = { op: 'unknown', text: '\u0001'.repeat(4096) };
   assert.ok(Buffer.byteLength(JSON.stringify(body)) > 24 * 1024);
   await assert.rejects(call(body), error => error.status === 400);
+});
+
+test('personal browsers render offline and return links to Gateway without contacting sites', async () => {
+  const path = join(scratch, 'personal.sock');
+  const personal = spawn(process.execPath, [join(here, '..', 'src', 'worker.js')], {
+    cwd: scratch, env: { ...process.env, HOME: scratch, TMPDIR: '/proc/self/cwd/t',
+      BROWSER_WORKER_SOCKET: path, BROWSER_PERSONAL: '1', BROWSER_START_URL: '',
+      BROWSER_CHROMIUM_PATH: process.env.BROWSER_CHROMIUM_PATH || '/usr/sbin/chromium' }
+  });
+  const send = body => call(body, path);
+  try {
+    for (let i = 0; i < 100 && !await lstat(path).catch(() => null); i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const hits = destinationHits;
+    await assert.rejects(send({ op: 'open' }), e => e.status === 400);
+    await send({ op: 'open_personal' });
+    const doc = { op: 'render', base: startUrl, html: `
+      <img src="${destinationUrl}"><script>document.body.innerText='ran script'</script>
+      <form method="post" action="${destinationUrl}"><input aria-label="Draft"><button>Send</button></form>
+      <a href="/guide">Read guide</a><a href="${destinationUrl}">External</a>` };
+    const rendered = await send(doc);
+    assert.ok(rendered.text.includes('Read guide'));
+    assert.ok(!rendered.text.includes('ran script'));
+    const ref = (page, name) => page.refs.find(entry => entry.name === name).ref;
+    const typed = await send({ op: 'type', ref: ref(rendered, 'Draft'), text: 'local draft' });
+    assert.deepEqual(await send({ op: 'click', ref: ref(typed, 'Read guide') }), { link: new URL('/guide', startUrl).href });
+    await assert.rejects(send({ op: 'click', ref: ref(typed, 'Send') }), e => e.status === 409);
+    await send(doc);
+    await assert.rejects(send({ op: 'click', ref: ref(typed, 'Read guide') }), e => e.status === 409);
+    assert.equal(destinationHits, hits);
+    await send({ op: 'close' });
+  } finally {
+    personal.kill('SIGTERM');
+    if (personal.exitCode === null) await once(personal, 'exit');
+  }
 });

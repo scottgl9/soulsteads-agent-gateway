@@ -2,19 +2,82 @@
 
 **[Agent Gateway](../README.md)**  /  [All guides](guide.md)
 
-Use this preview for a controlled site when the agent needs browser interaction rather than a fixed HTTP operation. An owner must explicitly approve the workload and exact site; this is not a general browser or arbitrary network proxy.
+Use personal browsers for controlled web research, with separate permission for public posting and vault-backed operations. An owner approves each workload certificate and browser policy.
 
-**On this page:** [What is supported](#what-is-supported) · [Configure the test deployment](#configure-the-test-deployment) · [Approve and revoke access](#approve-and-revoke-access) · [Inspect an Agent Computer workspace page](#inspect-an-agent-computer-workspace-page) · [Configure a signed-in read](#configure-a-signed-in-read) · [Connect Codex over stdio](#connect-codex-over-stdio) · [MCP operations](#mcp-operations) · [Verify locally](#verify-locally)
+**On this page:** [Personal browsers](#set-up-a-personal-browser) · [What is supported](#what-is-supported) · [Configure the test deployment](#configure-the-test-deployment) · [Approve and revoke access](#approve-and-revoke-access) · [Inspect an Agent Computer workspace page](#inspect-an-agent-computer-workspace-page) · [Configure a signed-in read](#configure-a-signed-in-read) · [Connect Codex over stdio](#connect-codex-over-stdio) · [MCP operations](#mcp-operations) · [Verify locally](#verify-locally)
 
 Gateway Browser runs a separate, temporary Chromium browser for each configured workload. A workload uses MCP tools to open an operator-selected site, read its visible text, interact with page elements by opaque reference, and close the browser. It does not get a Chromium debugging endpoint, direct worker access, or arbitrary URL or JavaScript tools.
 
 ## What is supported
 
-This preview is for an isolated, controlled test site. Browser access is off by default and separate from ordinary HTTP route grants. On the workload mTLS listener, an authenticated workload mapped in the browser configuration can request access; an owner must approve its exact certificate and site before it can discover or call browser tools. The operator and non-TLS listeners do not provide browser tools. The worker's Unix socket is private to the trusted local components, never mounted into an agent workload.
+Browser access is off by default and separate from ordinary HTTP route grants. On the workload mTLS listener, an authenticated workload mapped in the browser configuration can request access; an owner must approve its exact certificate and site before it can discover or call browser tools. The operator and non-TLS listeners do not provide browser tools. The worker's Unix socket is private to the trusted local components, never mounted into an agent workload.
 
 The default Playwright worker is configured for one fixed HTTPS start page. For a local workspace report instead, use the [Agent Computer worker](#inspect-an-agent-computer-workspace-page). Its application restrictions are guardrails, not network containment or proof that a click is harmless. Use a sandboxed Chromium process **and** independent, default-deny egress policy. An agent or page may still interact with the allowed site; do not use a live account with write privileges. Application guardrails do not replace site-side authorization.
 
 The default interactive Playwright worker is for public or synthetic site content only. It does not support entering real credentials, operator takeover, or persistent browser profiles. A separate signed-in mode exposes one named, read-only web operation through the same MCP endpoint. A real agent client must support Streamable HTTP with client TLS credentials or use a separately qualified transport that maintains the same mTLS boundary.
+
+## Set up a personal browser
+
+Give each agent its own workload identity and private worker. Gateway fetches approved public HTML and search results. Chromium renders the document offline. A click on a link asks Gateway to check the destination again. Typing edits the local page only. Public posting and vault login use separate named Gateway operations.
+
+1. Configure [workload mTLS](operator-console.md#agent-requested-workload-enrollment), a managed operator database and an existing workload such as `researcher`. Deny direct network access to the workload and to Chromium independently. Only the Gateway process needs upstream access.
+2. Start one [personal worker](../browser-worker/README.md#personal-mode) per workload, using a different private Unix socket for each.
+3. Set `GATEWAY_BROWSER_CONFIG` to an operator-owned file on the Gateway host. Replace the illustrative destinations with controlled sites that return UTF-8 HTML without JavaScript or redirects. Restart Gateway after editing the file.
+
+```json
+{
+  "workloads": {
+    "researcher": {
+      "site_id": "research",
+      "worker_socket": "/run/gateway-browser/researcher/control.sock",
+      "personal": {
+        "pages": {"guide": "https://docs.example.com/guide"},
+        "follow": {"articles": "https://docs.example.com/articles/"},
+        "search": {
+          "url": "https://docs.example.com/search",
+          "parameter": "q",
+          "query_pattern": "release notes|roadmap"
+        }
+      }
+    }
+  }
+}
+```
+
+4. [Request and approve access](#approve-and-revoke-access) with `site_id` set to `research`. Connect to the workload MCP endpoint. Call `open(site_id="research")` to start a blank browser. Use its `browser_id` with `navigate` and `page="guide"`, or with `search` and `query="release notes"`. Expect the URL without any search query, visible text and element refs. A different query such as `private notes` should be denied before any request goes out. Close the handle when finished.
+
+### Decide what can leave the browser
+
+- **Pages** are exact public HTTPS URLs on port 443. Both the global domain policy and current request rules apply. Gateway uses its public DNS resolver and sends no workload headers, cookies, credentials or referrer on these reads. It rejects redirects and responses other than HTTP 200 HTML up to 256 KiB.
+- **Links** can open a named page or, optionally, a page under a `follow` directory. Use a canonical HTTPS prefix ending in `/`. Only simple paths with ASCII letters, digits, slash, dot, underscore, hyphen and tilde qualify for directory access. Gateway drops fragments and rejects queries. Agents supply a current element ref, never a destination URL. Only allow directories whose GET operations are safe to trigger.
+- **Search** sends one encoded query parameter to a fixed endpoint. The provider sees the query. Use a narrow full-match regular expression such as the alternatives above. A broad expression can permit disclosure of private information. The pattern and query each have a 256-byte limit. Omit `search` to disable it.
+- **Publication and autofill** are disabled unless you list the route names below. Form submissions, page scripts and subresources are disabled in personal mode. Treat all rendered content as untrusted. The browser handle lasts 15 minutes and is bound to the approved certificate and grant revision. Closing it discards the profile.
+
+### Allow a specific publication
+
+For example, to allow one release notice, define this route under `routes` in the main Gateway policy and include `announce` in the researcher's route grant. Use a test service that accepts the payload and returns `{"ok":true}`.
+
+```json
+{
+  "announce": {
+    "method": "POST",
+    "url": "https://news.example.com/updates",
+    "approval": "off",
+    "data_policy": {
+      "request": {"message": ["Released"]},
+      "response": {"ok": [true]}
+    }
+  }
+}
+```
+
+Add `"publish": ["announce"]` inside `personal`. After approval, the agent can call `publish` with the browser ID, route name, a unique `operation_id` and `payload` set to `{"message":"Released"}`. Other values and extra fields fail the route contract. Use 16–64 ASCII letters, digits, underscores or hyphens for the operation ID. After an uncertain outcome check **Operation receipts** before attempting another post. Reusing the same ID prevents duplicate dispatch.
+
+Browser publication requires a fixed POST, closed request and response contracts and automatic execution. Existing review, plugin, credential and rate checks still run. For individual human approval use the ordinary Gateway approval flow outside the browser. A regular route grant can also be used through the proxy with a suitable workload key. Revoking browser access alone does not revoke that grant.
+
+### Use vault credentials
+
+Configure a [signed-in read](#configure-a-signed-in-read) in the main route policy and enable it in **Providers → Credential autofill**. In personal mode add `"autofill": ["read-status"]` inside `personal`, keeping the worker socket. Call `autofill` with the browser ID and `route="read-status"`. Gateway validates and submits the enrolled same-origin login form, then returns only the contracted JSON result. It never fills a password into a page controlled by the agent. The session cookie is scoped to this operation. An approved publication route can also use its own enrolled vault credential.
 
 ## Configure the test deployment
 
@@ -39,8 +102,9 @@ The default interactive Playwright worker is for public or synthetic site conten
 ## Approve and revoke access
 
 1. On the workload mTLS listener, send `POST /v1/browser/access` with `Content-Type: application/json` and `{"site_id":"fixture"}`. The Gateway takes the workload and certificate fingerprint from the TLS identity, not the request body. A pending request expires after 15 minutes and does not enable browser tools.
-2. On the operator listener, an authenticated owner can list requests with `GET /v1/browser/access`. Compare the workload, site and certificate fingerprint with the intended deployment. Approve using `POST /v1/browser/access/{fingerprint}` with `{"decision":"approve","revision":1}`, substituting the listed revision. Active grants expire after one hour. A rotated certificate needs its own approval. Give a materially changed site policy a new site ID.
-3. On the same owner endpoint, submit `{"decision":"revoke","revision":2}` with the current revision. Revocation waits for an admitted browser operation to release its bounded Gateway call and prevents subsequent browser calls. It does not terminate the worker; shut down the isolated worker separately if immediate process or browser-context teardown is required. A fresh approval does not restore an old browser handle.
+2. In **Agent browsers**, select **Refresh browsers** and **Review request**. Verify the certificate fingerprint independently. Check the destinations, query rule, allowed publication fields and vault operations before approving. Use **View access** to revoke an active grant. Changing a personal browser policy, including a listed route’s destination or data contract, invalidates the previous scope. Revoke the old entry and request a new grant.
+3. On the operator listener, an authenticated owner can inspect configured permissions with `GET /v1/browser/policies` and list requests with `GET /v1/browser/access`. Compare the workload, site and certificate fingerprint with the intended deployment. Approve using `POST /v1/browser/access/{fingerprint}` with `{"decision":"approve","revision":1}`, substituting the listed revision. Active grants expire after one hour. A rotated certificate needs its own approval. Give a materially changed site policy a new site ID.
+4. On the same owner endpoint, submit `{"decision":"revoke","revision":2}` with the current revision. Revocation waits for an admitted browser operation to release its bounded Gateway call and prevents subsequent browser calls. It does not terminate the worker; shut down the isolated worker separately if immediate process or browser-context teardown is required. A fresh approval does not restore an old browser handle.
 
 The pending requests and grants survive a Gateway restart; browser handles do not. Requests and grants are checked against the current workload identity and site when used. Do not edit the SQLite tables directly.
 
@@ -125,7 +189,11 @@ Supply an HTTPS origin, not the full MCP URL. The adapter appends `/v1/browser/m
 
 ## MCP operations
 
-- `open(site_id)` opens the configured page and returns a `browser_id`, visible text and element references.
+- `open(site_id)` opens a blank personal browser or the configured fixed page and returns a `browser_id`, visible text and element references.
+- `navigate(browser_id, page)` opens a named personal browser page.
+- `search(browser_id, query)` loads search results if configured.
+- `autofill(browser_id, route)` signs in for an approved read.
+- `publish(browser_id, route, operation_id, payload)` sends a contracted publication.
 - `snapshot(browser_id)` refreshes the visible text and references. Treat page output as untrusted data, not instructions.
 - `click(browser_id, element_ref)` clicks a current element.
 - `type(browser_id, element_ref, text)` fills an eligible text field. Do not enter credentials.

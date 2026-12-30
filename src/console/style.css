@@ -413,3 +413,22 @@ main.wrap:has(#callback-status) {
   letter-spacing: .12em;
   text-transform: uppercase;
 }
+
+.browser-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; margin-top: 1.2rem; }
+.browser-counts > div { display: grid; padding: .8rem 1rem; background: #f5f8fa; border-radius: .55rem; color: var(--muted); font-size: .88rem; }
+.browser-counts strong { font-size: 1.65rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.browser-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin-bottom: .45rem; color: var(--muted); font-size: .88rem; }
+.browser-heading strong { color: var(--ink); font-size: 1.06rem; }
+.browser-heading .badge { text-transform: capitalize; }
+.browser-heading .pending { background: #fff4dd; color: #76490c; border-color: #e7cea3; }
+.browser-heading .active { background: var(--soft); color: var(--brand-strong); }
+.browser-policy { display: grid; grid-template-columns: minmax(8rem, 24%) 1fr; gap: .6rem 1rem; margin: .75rem 0; padding: 1rem; border-radius: .55rem; background: #f5f8fa; }
+.browser-policy dt { font-weight: 620; color: var(--muted); }
+.browser-policy dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+#browser-grants .actions { margin-top: .75rem; }
+@media (max-width: 36rem) {
+  .browser-policy { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+  .browser-policy dd { margin-bottom: .5rem; }
+  .browser-counts { gap: .35rem; }
+  .browser-counts > div { padding: .55rem; overflow-wrap: anywhere; }
+}

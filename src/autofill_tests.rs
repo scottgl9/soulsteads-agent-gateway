@@ -12,6 +12,8 @@ const HOST: &str = "providers.example.com";
 struct Site {
     resolutions: AtomicUsize,
     posts: AtomicUsize,
+    publications: AtomicUsize,
+    searches: AtomicUsize,
     reads: AtomicUsize,
     changed_form: AtomicBool,
     cookie_wrong_path: AtomicBool,
@@ -147,7 +149,14 @@ async fn toggle(admin: &Router, owner: &str, name: &str, enabled: bool) -> Statu
     .await
     .status()
 }
-async fn signed_in_mcp(app: App, dir: &std::path::Path, admin: &Router, owner: &str, site: &Site) {
+async fn signed_in_mcp(
+    app: App,
+    dir: &std::path::Path,
+    admin: &Router,
+    owner: &str,
+    site: &Site,
+    personal: bool,
+) {
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,
@@ -178,12 +187,42 @@ async fn signed_in_mcp(app: App, dir: &std::path::Path, admin: &Router, owner: &
     .unwrap();
     let tls = agent_tls::Tls::from_path(&app, tls_file).unwrap();
     let browser_file = dir.join("browser.json");
+    let worker_socket = dir.join("browser.sock");
+    let mut worker = None;
+    let slot = if personal {
+        let socket = tokio::net::UnixListener::bind(&worker_socket).unwrap();
+        let control = Router::new().route(
+            "/v1/control",
+            post(|Json(request): Json<Value>| async move {
+                match request["op"].as_str().unwrap() {
+                    "open_personal" => Json(json!({"text":"","refs":[]})),
+                    "render" => {
+                        assert!(!request["base"].as_str().unwrap().contains('?'));
+                        Json(json!({"text":request["html"],"refs":[]}))
+                    }
+                    "click" if request["ref"] == "article" => {
+                        Json(json!({"link":format!("https://{HOST}/articles/intro#section")}))
+                    }
+                    "click" => Json(json!({"link":format!("https://{HOST}/unlisted")})),
+                    _ => panic!("unexpected worker request"),
+                }
+            }),
+        );
+        worker = Some(tokio::spawn(async move {
+            axum::serve(socket, control).await.unwrap()
+        }));
+        json!({"site_id":"fixture","worker_socket":worker_socket,"personal":{
+            "pages":{"guide":format!("https://{HOST}/guide"),"redirect":format!("https://{HOST}/redirect")},
+            "follow":{"articles":format!("https://{HOST}/articles/")},
+            "search":{"url":format!("https://{HOST}/search"),"parameter":"q","query_pattern":"release & notes"},
+            "autofill":["form"],"publish":["announce"]
+        }})
+    } else {
+        json!({"site_id":"fixture","signed_in_read":"form"})
+    };
     std::fs::write(
         &browser_file,
-        json!({"workloads":{"worker":{
-            "site_id":"fixture","signed_in_read":"form"
-        }}})
-        .to_string(),
+        json!({"workloads":{"worker":slot}}).to_string(),
     )
     .unwrap();
     let browser = browser::BrowserConfig::load(&browser_file)
@@ -213,10 +252,10 @@ async fn signed_in_mcp(app: App, dir: &std::path::Path, admin: &Router, owner: &
             .header(header::ACCEPT, "application/json, text/event-stream")
             .body(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string())
     };
-    let read = || {
+    let read = |args: &Value| {
         send(
             "tools/call",
-            json!({"name":"signed_in_read","arguments":{}}),
+            json!({"name":if personal {"autofill"} else {"signed_in_read"},"arguments":args}),
         )
     };
     let rpc = |wire: &str| -> Value {
@@ -229,7 +268,7 @@ async fn signed_in_mcp(app: App, dir: &std::path::Path, admin: &Router, owner: &
     let resolutions = site.resolutions.load(Ordering::Relaxed);
     let reads = site.reads.load(Ordering::Relaxed);
     let posts = site.posts.load(Ordering::Relaxed);
-    assert_eq!(read().send().await.unwrap().status(), 401);
+    assert_eq!(read(&json!({})).send().await.unwrap().status(), 401);
     let pending = client
         .post(format!("{origin}/v1/browser/access"))
         .header(header::CONTENT_TYPE, "application/json")
@@ -262,7 +301,115 @@ async fn signed_in_mcp(app: App, dir: &std::path::Path, admin: &Router, owner: &
         .iter()
         .map(|v| v["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["signed_in_read"]);
+    let args = if personal {
+        assert!(
+            names.contains(&"publish")
+                && names.contains(&"navigate")
+                && names.contains(&"autofill")
+        );
+        assert!(!names.contains(&"signed_in_read"));
+        let summary =
+            body(api(admin, "GET", "/v1/browser/policies", Some(owner), None).await).await;
+        assert_eq!(
+            summary["worker"]["publish"]["announce"]["request"],
+            json!({"message":["Released"]})
+        );
+        assert!(!summary.to_string().contains("browser.sock"));
+        let call = async |name: &str, arguments: Value| {
+            let wire = send("tools/call", json!({"name":name,"arguments":arguments}))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let result = rpc(&wire);
+            result["result"]["content"][0]["text"]
+                .as_str()
+                .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        };
+        let opened = call("open", json!({"site_id":"fixture"})).await.unwrap();
+        let id = &opened["browser_id"];
+        assert!(id.is_string());
+        for (tool, args) in [
+            (
+                "navigate",
+                json!({"browser_id":id,"page":"https://elsewhere.example.com"}),
+            ),
+            ("navigate", json!({"browser_id":id,"page":"redirect"})),
+            ("click", json!({"browser_id":id,"element_ref":"offsite"})),
+            (
+                "search",
+                json!({"browser_id":id,"query":"release & notes private"}),
+            ),
+            ("autofill", json!({"browser_id":id,"route":"basic"})),
+            (
+                "publish",
+                json!({"browser_id":id,"route":"announce","payload":{"message":"private"},"operation_id":"operation-number-1"}),
+            ),
+            (
+                "publish",
+                json!({"browser_id":id,"route":"announce","payload":{"message":"Released","extra":true},"operation_id":"operation-number-2"}),
+            ),
+            (
+                "publish",
+                json!({"browser_id":id,"route":"other","payload":{"message":"Released"},"operation_id":"operation-number-3"}),
+            ),
+        ] {
+            assert!(call(tool, args).await.is_none(), "{tool}");
+        }
+        assert_eq!(site.searches.load(Ordering::Relaxed), 0);
+        assert_eq!(site.publications.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            call("navigate", json!({"browser_id":id,"page":"guide"}))
+                .await
+                .unwrap()["text"],
+            "Guide"
+        );
+        assert_eq!(
+            call("search", json!({"browser_id":id,"query":"release & notes"}))
+                .await
+                .unwrap()["text"],
+            "Results"
+        );
+        assert_eq!(site.searches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            call("click", json!({"browser_id":id,"element_ref":"article"}))
+                .await
+                .unwrap()["text"],
+            "Article"
+        );
+        let publish = json!({"browser_id":id,"route":"announce","payload":{"message":"Released"},"operation_id":"operation-number-4"});
+        assert_eq!(
+            call("publish", publish.clone()).await.unwrap(),
+            json!({"ok":true})
+        );
+        assert!(call("publish", publish).await.is_none());
+        assert_eq!(site.publications.load(Ordering::Relaxed), 1);
+        let rules = json!({"revision":0,"agents":{"worker":{"mode":"denylist","rules":[
+            {"action":"deny","methods":["GET"],"path":"/search"},
+            {"action":"deny","methods":["POST"],"path":"/announce"}
+        ]}}});
+        assert_eq!(
+            api(admin, "PUT", "/v1/rules", Some(owner), Some(rules))
+                .await
+                .status(),
+            200
+        );
+        assert!(
+            call("search", json!({"browser_id":id,"query":"release & notes"}))
+                .await
+                .is_none()
+        );
+        assert!(call("publish",json!({"browser_id":id,"route":"announce","payload":{"message":"Released"},"operation_id":"operation-number-5"})).await.is_none());
+        assert_eq!(site.searches.load(Ordering::Relaxed), 1);
+        assert_eq!(site.publications.load(Ordering::Relaxed), 1);
+        json!({"browser_id":id,"route":"form"})
+    } else {
+        assert_eq!(names, ["signed_in_read"]);
+        json!({})
+    };
+    let read = || read(&args);
     let disabled = rpc(&read().send().await.unwrap().text().await.unwrap());
     assert!(disabled.get("error").is_some());
     assert_eq!(site.resolutions.load(Ordering::Relaxed), resolutions);
@@ -304,12 +451,24 @@ async fn signed_in_mcp(app: App, dir: &std::path::Path, admin: &Router, owner: &
             .is_some()
     );
     assert_eq!(site.resolutions.load(Ordering::Relaxed), resolutions + 1);
+    if let Some(worker) = worker {
+        worker.abort();
+    }
     task.abort();
     let _ = task.await;
 }
 
 #[tokio::test]
 async fn vault_autofill_requires_enrollment_and_keeps_all_login_material_upstream() {
+    exercise_vault(false).await;
+}
+
+#[tokio::test]
+async fn personal_browser_enforces_search_publication_and_autofill_policy() {
+    exercise_vault(true).await;
+}
+
+async fn exercise_vault(personal: bool) {
     let dir = TempDir::new();
     let socket = dir.0.join("socket");
     let site = Arc::new(Site::default());
@@ -323,6 +482,36 @@ async fn vault_autofill_requires_enrollment_and_keeps_all_login_material_upstrea
     let plugin = tokio::spawn(async move { axum::serve(uds, resolver).await.unwrap() });
     let (addr, ca, server) = serve_tls_fixture(
         Router::new()
+            .route(
+                "/articles/intro",
+                axum::routing::get(|| async { Html("Article") }),
+            )
+            .route("/guide", axum::routing::get(|| async { Html("Guide") }))
+            .route(
+                "/redirect",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("/guide") }),
+            )
+            .route(
+                "/search",
+                axum::routing::get(
+                    |State(site): State<Arc<Site>>, req: Request<Body>| async move {
+                        site.searches.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(req.uri().query(), Some("q=release+%26+notes"));
+                        assert!(!req.headers().contains_key(header::COOKIE));
+                        Html("Results")
+                    },
+                ),
+            )
+            .route(
+                "/announce",
+                post(
+                    |State(site): State<Arc<Site>>, Json(payload): Json<Value>| async move {
+                        site.publications.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(payload, json!({"message":"Released"}));
+                        Json(json!({"ok":true}))
+                    },
+                ),
+            )
             .route("/login", axum::routing::get(page))
             .route("/signin", post(submit))
             .route("/token", post(token))
@@ -330,7 +519,15 @@ async fn vault_autofill_requires_enrollment_and_keeps_all_login_material_upstrea
             .with_state(site.clone()),
     )
     .await;
-    let cfg = settings(&socket);
+    let mut cfg = settings(&socket);
+    if personal {
+        cfg["routes"]["announce"] = json!({"method":"POST","url":format!("https://{HOST}/announce"),"approval":"off",
+            "data_policy":{"request":{"message":["Released"]},"response":{"ok":[true]}}});
+        cfg["agents"]["worker"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("announce"));
+    }
     let db = dir.0.join("managed.sqlite");
     let mut app = App::new(
         serde_json::from_value(cfg.clone()).unwrap(),
@@ -394,7 +591,7 @@ async fn vault_autofill_requires_enrollment_and_keeps_all_login_material_upstrea
             403
         );
     }
-    signed_in_mcp(app, &dir.0, &admin, &owner, &site).await;
+    signed_in_mcp(app, &dir.0, &admin, &owner, &site, personal).await;
     let audit = body(api(&admin, "GET", "/v1/audit?limit=500", Some(&owner), None).await)
         .await
         .to_string();
@@ -404,6 +601,8 @@ async fn vault_autofill_requires_enrollment_and_keeps_all_login_material_upstrea
         "fixture-csrf-value",
         "signed-in",
         "fixture-access",
+        "release & notes",
+        "Released",
     ] {
         assert!(!audit.contains(value));
     }

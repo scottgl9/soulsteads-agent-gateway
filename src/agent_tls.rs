@@ -401,7 +401,7 @@ pub(crate) async fn serve(
     agent: Router,
     app: App,
     tls: Option<Arc<Tls>>,
-    browser_config: Option<crate::browser::BrowserConfig>,
+    mut browser_config: Option<crate::browser::BrowserConfig>,
 ) -> io::Result<()> {
     let Some(tls) = tls else {
         return axum::serve(listener, agent).await;
@@ -415,10 +415,13 @@ pub(crate) async fn serve(
             crate::audit::observe,
         ))
         .with_state(app.clone());
-    if let Some(config) = &browser_config {
-        config
+    if let Some(config) = &mut browser_config {
+        let policies = config
             .validate(&app)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        app.browser_policies
+            .set(policies)
+            .map_err(|_| io::Error::other("browser already configured"))?;
     }
     let browser_config = browser_config.map(Arc::new);
     if let Some(config) = &browser_config {

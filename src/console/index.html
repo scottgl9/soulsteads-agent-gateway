@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/console/config-storage.css">
   <script src="/console/config-storage.js" defer></script>
   <script src="/console/decision.js" defer></script>
+  <script src="/console/browsers.js" defer></script>
   <script src="/console/enrollment.js" defer></script>
   <script src="/console/connections.js" defer></script>
 </head>
@@ -35,6 +36,7 @@
           <span class="nav-label">Access</span>
           <a href="#approvals" data-section="approvals" data-icon="stamp">Approvals</a>
           <a href="#keys" data-section="keys" data-icon="key">Workload keys</a>
+          <a href="#browsers" data-section="browsers" data-icon="globe">Agent browsers</a>
           <a href="#user-admin" data-section="user-admin" data-icon="users">Users</a>
         </div>
         <div class="nav-group">
@@ -163,6 +165,19 @@
               <summary>Emergency identity suspension</summary>
               <ul class="items" id="identity-list" aria-label="Workload and operator identities"></ul>
             </details>
+          </section>
+          <section class="card" id="browsers" hidden>
+            <div class="page-heading">
+              <div><h2>Agent browsers</h2><p>Review each agent’s destinations and privileges before granting access for one hour.</p></div>
+              <button type="button" class="secondary" data-icon="refresh" id="browser-refresh">Refresh browsers</button>
+            </div>
+            <div class="browser-counts" id="browser-counts"></div>
+            <p role="status" id="browser-status"></p>
+            <h3>Certificate access</h3>
+            <ul class="items" id="browser-grants" aria-label="Browser access requests and grants"></ul>
+            <h3>Configured browsers</h3>
+            <p>Host configuration sets the limits. Route rules and credential autofill settings still apply.</p>
+            <ul class="items" id="browser-policies" aria-label="Browser policies"></ul>
           </section>
           <section class="card" id="rules-admin" hidden>
             <div class="page-heading"><div><h2>Request policy</h2><p>Default and agent rules both apply to configured routes. A matching deny blocks the operation.</p></div></div>

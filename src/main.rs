@@ -41,7 +41,7 @@ mod autofill;
 mod autofill_tests;
 mod browser;
 mod browser_access;
-mod browser_read;
+mod browser_route;
 mod connections;
 mod console;
 mod credentials;
@@ -137,6 +137,8 @@ struct App {
     approvals: Arc<Mutex<approval::Approvals>>,
     decision_settings: Arc<decision_settings::Settings>,
     enrollments: Arc<workload_enrollment::Enrollments>,
+    browser_policies: Arc<std::sync::OnceLock<serde_json::Value>>,
+    domains: Arc<policy::DomainPolicy>,
     browser_access_gate: Arc<tokio::sync::RwLock<()>>,
     workload_tls: Arc<std::sync::OnceLock<Arc<agent_tls::Tls>>>,
     routes: Arc<Routes>,
@@ -182,6 +184,7 @@ impl App {
         let oauth = config.take_oauth()?;
         let agent_reviews = std::mem::take(&mut config.agent_reviews);
         let router_credential = decision::RouterCredential::from_environment(&get_secret)?;
+        let domains = Arc::new(config.domains.clone());
         let (routes, agents, agent_modes, model_config) = config.compile(get_secret)?;
         if routes.values().any(|route| {
             route.connection_operation.is_some_and(|operation| {
@@ -246,6 +249,8 @@ impl App {
             budgets,
             decision_settings,
             enrollments: Default::default(),
+            domains,
+            browser_policies: Default::default(),
             browser_access_gate: Default::default(),
             workload_tls: Default::default(),
             accounts: None,
@@ -669,7 +674,7 @@ async fn forward(
     let fp = workload_fingerprint(req.headers())?;
     let journal = req.extensions().get::<audit::Journal>().cloned();
     let identity = req.extensions().get::<agent_tls::Identity>().cloned();
-    let browser_read = req.extensions().get::<browser_read::Permit>().cloned();
+    let browser_route = req.extensions().get::<browser_route::Permit>().cloned();
     let caller = app.authorize_route(fp, route_name)?;
     if let Some(store) = &app.accounts
         && operations::held(store)?
@@ -685,7 +690,7 @@ async fn forward(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         app.mode_with_settings(&caller, route_name, &rules, &decision)
     };
-    if mode == policy::Mode::Deny || (browser_read.is_some() && mode != policy::Mode::Auto) {
+    if mode == policy::Mode::Deny || (browser_route.is_some() && mode != policy::Mode::Auto) {
         return Err(StatusCode::FORBIDDEN);
     }
     let approval_required = mode == policy::Mode::Approval;
@@ -964,7 +969,7 @@ async fn forward(
     };
     if let Some(managed) = &route.managed_credential {
         let check = || {
-            if let Some(permit) = &browser_read {
+            if let Some(permit) = &browser_route {
                 permit.require(app, identity.as_ref())?;
             }
             if let Some(id) = &identity {
@@ -1073,7 +1078,7 @@ async fn forward(
     {
         outbound = outbound.header("Idempotency-Key", op.upstream_key(&agent));
     }
-    if let Some(permit) = &browser_read {
+    if let Some(permit) = &browser_route {
         permit.require(app, identity.as_ref())?;
     }
     let response = outbound.send().await.map_err(upstream_error);

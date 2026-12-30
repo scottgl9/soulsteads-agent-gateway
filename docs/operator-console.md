@@ -221,6 +221,10 @@ Pending requests expire after 24 hours. The workload can resubmit for the same a
 
 Owner endpoints are `GET /v1/workload-enrollments` and `POST /v1/workload-enrollments/{fingerprint}/approve` or `/revoke`. Both mutations require the listed `revision`. Approval also requires `verified_fingerprint` from the independent certificate check.
 
+## Agent browsers
+
+Owners can review [browser permissions](browser.md#set-up-a-personal-browser) under **Access → Agent browsers**. Expand a configured browser to inspect its pages, link directories, search pattern, publication destinations and payload contracts. For a pending request, verify the certificate fingerprint independently before approving. Use **View access → Revoke access** to stop future browser calls. **Providers → Credential autofill** separately controls the enrolled vault operations.
+
 ## Consequential operations
 
 Add `consequential` to a mutating route in the gateway configuration to require two distinct managed operator identities and enforce an operation cap and a shared account cap. Assign each approver one controlled account. A second session for the same account cannot supply a second vote. The required approvals and quotas appear in the route inventory, the effective workflow view, and policy previews for affected routes.

@@ -85,10 +85,7 @@ pub(crate) struct Active {
     agents: BTreeMap<String, CompiledSet>,
 }
 
-fn pattern(source: &Option<String>) -> Result<Option<Regex>, &'static str> {
-    let Some(source) = source else {
-        return Ok(None);
-    };
+pub(crate) fn full_match(source: &str) -> Result<Regex, &'static str> {
     if source.is_empty() || source.len() > MAX_PATTERN || source.chars().any(char::is_control) {
         return Err("an invalid length or control characters. Use 1–256 bytes.");
     }
@@ -102,7 +99,7 @@ fn pattern(source: &Option<String>) -> Result<Option<Regex>, &'static str> {
     };
     // Validate the unwrapped expression so input cannot escape the full-match group.
     compile(source)?;
-    compile(&format!(r"\A(?:{source})\z")).map(Some)
+    compile(&format!(r"\A(?:{source})\z"))
 }
 
 impl CompiledRule {
@@ -126,8 +123,18 @@ impl CompiledRule {
         Ok(Self {
             action: raw.action,
             methods,
-            host: pattern(&raw.host).map_err(|error| format!("Host pattern has {error}"))?,
-            path: pattern(&raw.path).map_err(|error| format!("Path pattern has {error}"))?,
+            host: raw
+                .host
+                .as_deref()
+                .map(full_match)
+                .transpose()
+                .map_err(|error| format!("Host pattern has {error}"))?,
+            path: raw
+                .path
+                .as_deref()
+                .map(full_match)
+                .transpose()
+                .map_err(|error| format!("Path pattern has {error}"))?,
         })
     }
 
@@ -232,7 +239,13 @@ impl Active {
         self.source.revision
     }
 
-    fn permits_target(&self, agent: &str, method: &Method, host: &str, path: &str) -> bool {
+    pub(crate) fn permits_target(
+        &self,
+        agent: &str,
+        method: &Method,
+        host: &str,
+        path: &str,
+    ) -> bool {
         self.default
             .as_ref()
             .is_none_or(|s| s.permits(method, host, path))
