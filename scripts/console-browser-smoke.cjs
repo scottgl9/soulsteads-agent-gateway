@@ -212,7 +212,8 @@ async function stopGateway(process) {
       publish:{announce:{destination:'https://news.example.com/updates', request:{message:['Released']}}},
       autofill:{status:{destination:'https://docs.example.com/status'}}
     }}}));
-    await page.route('**/v1/browser/access', route => route.fulfill({json:[grant]}));
+    const stale = {...grant, fingerprint:'ef'.repeat(32), scope:'research@previous', state:'active'};
+    await page.route('**/v1/browser/access', route => route.fulfill({json:[grant, stale]}));
     await page.route('**/v1/browser/access/*', route => {
       const {decision, revision} = route.request().postDataJSON();
       assert.equal(revision,grant.revision++);
@@ -221,6 +222,8 @@ async function stopGateway(process) {
       return route.fulfill({json:grant});
     });
     await page.locator('#browser-refresh').click();
+    await page.getByText('Policy changed',{exact:true}).waitFor();
+    assert.match(await page.locator('#browser-counts').innerText(), /0\s*Active grants/);
     await page.getByText('Review request',{exact:true}).click();
     const approveBrowser = page.getByRole('button',{name:'Approve for 1 hour'});
     assert(await approveBrowser.isDisabled());
@@ -232,7 +235,7 @@ async function stopGateway(process) {
     await page.getByLabel(/I verified the certificate/).check();
     await approveBrowser.click();
     await waitStatus(page, 'browser-status', 'Access approved');
-    await page.getByText('View access',{exact:true}).click();
+    await page.locator('#browser-grants li').filter({hasText:'active'}).getByText('View access',{exact:true}).click();
     confirm(page);
     await page.getByRole('button',{name:'Revoke access',exact:true}).click();
     await waitStatus(page, 'browser-status', 'Access removed');

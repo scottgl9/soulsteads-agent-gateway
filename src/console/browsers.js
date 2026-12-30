@@ -45,7 +45,7 @@ function browserGrant(item, policy) {
   const entry = element('li');
   const heading = element('div');
   heading.className = 'browser-heading';
-  const badge = element('span', item.state);
+  const badge = element('span', item.state === 'stale' ? 'Policy changed' : item.state);
   badge.className = 'badge ' + item.state;
   heading.append(element('strong', item.workload), badge, element('span', item.site_id));
   if (['active', 'pending'].includes(item.state)) {
@@ -71,7 +71,7 @@ function browserGrant(item, policy) {
     review.append(label);
     controls.append(approve);
   }
-  if (['pending', 'active'].includes(item.state)) {
+  if (['pending', 'active', 'stale'].includes(item.state)) {
     const action = item.state === 'pending' ? 'Reject request' : 'Revoke access';
     controls.append(button(action, () => {
       if (window.confirm(`${action} for ${item.workload} on ${item.site_id}?`)) decideBrowser(item, 'revoke');
@@ -88,9 +88,10 @@ async function loadBrowsers(context) {
   const [policies, grants] = await Promise.all([api(context, '/v1/browser/policies'), api(context, '/v1/browser/access')]);
   if (context !== session || generation !== browserGeneration) return;
   const configured = Object.entries(policies);
-  const states = ['pending', 'active', 'expired', 'revoked'];
+  const states = ['pending', 'active', 'stale', 'expired', 'revoked'];
   for (const item of grants) {
     if (item.state !== 'revoked' && item.expires_at * 1000 <= Date.now()) item.state = 'expired';
+    if (['pending', 'active'].includes(item.state) && policies[item.workload]?.scope !== item.scope) item.state = 'stale';
   }
   grants.sort((a, b) => states.indexOf(a.state) - states.indexOf(b.state));
   const metrics = [['Pending review', grants.filter(g => g.state === 'pending').length],
@@ -116,10 +117,12 @@ async function decideBrowser(item, decision) {
   if (context?.role !== 'owner' || changingBrowser) return;
   changingBrowser = true;
   const status = $('browser-status');
+  let saved = false;
   try {
     await api(context, '/v1/browser/access/' + encodeURIComponent(item.fingerprint),
       sendJson('POST', {revision: item.revision, decision}));
     if (session !== context) return;
+    saved = true;
     await loadBrowsers(context);
     if (session === context) {
       status.textContent = decision === 'approve' ? `Access approved for ${item.workload}.` : `Access removed for ${item.workload}.`;
@@ -128,7 +131,9 @@ async function decideBrowser(item, decision) {
   } catch (error) {
     if (session === context) {
       $('browser-grants').replaceChildren();
-      status.textContent = error.message + ' Refresh browsers to check the current state.';
+      $('browser-counts').replaceChildren();
+      status.textContent = saved ? 'Decision saved. Refresh browsers to see the latest grants.'
+        : error.message + ' Refresh browsers to check the current state.';
     }
   } finally {
     if (session === context) changingBrowser = false;

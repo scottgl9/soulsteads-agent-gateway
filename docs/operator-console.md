@@ -4,7 +4,7 @@
 
 Use the private console to enroll an owner, grant named operations, review requests or suspend access. The operator plane is separate from the workload listener; neither an operator session nor a policy draft is a workload credential.
 
-**On this page:** [Initial setup](#initial-setup) · [Operator roles](#operator-roles) · [Agent rules](#agent-rules) · [Decision models](#decision-models) · [Operator SSO](#operator-sso) · [Emergency identity suspension](#emergency-identity-suspension) · [Agent-requested workload enrollment](#agent-requested-workload-enrollment) · [Consequential operations](#consequential-operations) · [Provider enrollment and audit](#provider-enrollment-and-audit) · [Read the policy dashboard](#read-the-policy-dashboard) · [Browser qualification](#browser-qualification)
+**On this page:** [Initial setup](#initial-setup) · [Operator roles](#operator-roles) · [Agent rules](#agent-rules) · [Decision models](#decision-models) · [Operator SSO](#operator-sso) · [Emergency identity suspension](#emergency-identity-suspension) · [Agent-requested workload enrollment](#agent-requested-workload-enrollment) · [Agent browsers](#agent-browsers) · [Consequential operations](#consequential-operations) · [Provider enrollment and audit](#provider-enrollment-and-audit) · [Read the policy dashboard](#read-the-policy-dashboard) · [Browser qualification](#browser-qualification)
 
 ## Initial setup
 

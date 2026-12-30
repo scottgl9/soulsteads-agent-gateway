@@ -37,7 +37,8 @@ w.fetch = async (url, opts) => {
 (async () => {
   for (const script of d.querySelectorAll('script[src]')) {
     const local = script.getAttribute('src').split('/').at(-1);
-    vm.runInContext(fs.readFileSync(path.join(root, local), 'utf8'), dom.getInternalVMContext());
+    const directory = local === 'config-storage.js' ? path.join(__dirname, '../vendor/soulsteads-platform') : root;
+    vm.runInContext(fs.readFileSync(path.join(directory, local), 'utf8'), dom.getInternalVMContext());
   }
   await settle();
   w.eval(`session={role:'owner'}; $('workspace').hidden=false; $('receipts').hidden=false;`);
