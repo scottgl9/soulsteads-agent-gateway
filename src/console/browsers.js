@@ -24,37 +24,87 @@ function responseScope(contract) {
   return contract ? JSON.stringify(fields(contract)) : 'Unavailable';
 }
 
-function browserPolicy(policy) {
+function browserPolicy(policy, editing = false) {
   const grid = element('dl');
   grid.className = 'browser-policy';
-  function add(label, description) {
-    grid.append(element('dt', label), element('dd', description));
+  const disabled = new Set(policy.disabled);
+  function add(label, description, key) {
+    const term = element('dt', label);
+    if (key && editing) {
+      const input = element('input');
+      input.type = 'checkbox';
+      input.value = key;
+      input.defaultChecked = !disabled.has(key);
+      const choice = element('label');
+      choice.append(input, document.createTextNode(label));
+      term.replaceChildren(choice);
+    } else if (disabled.has(key)) {
+      grid.append(term, element('dd', 'Disabled'));
+      return false;
+    }
+    grid.append(term, element('dd', description));
+    return true;
   }
   add('Browser', `${browserModes[policy.mode]} · ${policy.site_id}`);
   if (policy.mode === 'personal') {
-    for (const [name, url] of Object.entries(policy.pages)) add(name, url);
-    for (const [name, url] of Object.entries(policy.follow)) add(`Follow · ${name}`, url);
+    for (const [name, url] of Object.entries(policy.pages)) add(`Page · ${name}`, url, `pages:${name}`);
+    for (const [name, url] of Object.entries(policy.follow)) add(`Follow · ${name}`, url, `follow:${name}`);
     const search = policy.search;
-    add('Search', search ? `${search.url} · ${search.parameter} must match ${search.query_pattern}` : 'Disabled');
+    add('Search', search ? `${search.url} · ${search.parameter} must match ${search.query_pattern}` : 'Disabled', search && 'search');
     const publish = Object.entries(policy.publish);
     if (!publish.length) add('Publishing', 'Disabled');
     for (const [name, route] of publish) {
-      add(`Publish · ${name}`, `POST ${route.destination}${route.vault_binding ? ' · Vault authentication' : ''}`);
+      const auth = route.vault_binding ? 'Vault · ' + route.authentication : route.authentication;
+      if (!add(`Publish · ${name}`, `POST ${route.destination} · ${auth || 'Authentication unavailable'}`, `publish:${name}`)) continue;
       add('Allowed fields and values', JSON.stringify(route.request));
       add('Publishing response scope', responseScope(route.response));
     }
     const reads = Object.entries(policy.autofill);
     if (!reads.length) add('Vault reads', 'Disabled');
     for (const [name, route] of reads) {
-      add(`Vault · ${name}`, `GET ${route.destination}`);
+      if (!add(`Vault · ${name}`, `GET ${route.destination}`, `autofill:${name}`)) continue;
       add('Vault response scope', responseScope(route.response));
     }
   } else if (policy.mode === 'signed_in_read') {
     add(policy.route, `GET ${policy.destination}`);
+    add('Vault response scope', responseScope(policy.response));
   } else {
     add('Worker', policy.mode === 'fixed' ? 'Verify the start page and network restrictions on the worker host. Interaction is enabled.' : 'Only open, snapshot and close are available.');
   }
   return grid;
+}
+
+function browserEditor(agent, policy) {
+  const form = element('form');
+  const grid = browserPolicy(policy, true);
+  const choices = [...grid.querySelectorAll('input')];
+  const save = element('button', 'Save permissions');
+  save.type = 'submit';
+  save.className = 'primary';
+  save.disabled = true;
+  const count = element('span');
+  const update = () => {
+    const enabled = choices.filter(input => input.checked).length;
+    count.textContent = `${enabled} of ${choices.length} enabled`;
+    save.disabled = !choices.some(input => input.checked !== input.defaultChecked);
+  };
+  grid.addEventListener('change', update);
+  update();
+  const actions = element('div');
+  actions.className = 'actions';
+  actions.append(save, count);
+  if (Object.keys(policy.follow).length) {
+    form.append(element('p', 'Allowed directories can include pages you turn off for direct navigation.'));
+  }
+  form.append(grid, element('p', 'Saving revokes all active grants and pending requests for this agent.'), actions);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    if (save.disabled || !window.confirm(`Save permissions for ${agent} and revoke its browser access? A new request and approval will be required.`)) return;
+    const disabled = choices.filter(input => !input.checked).map(input => input.value);
+    changeBrowser('/v1/browser/policies/' + encodeURIComponent(agent),
+      sendJson('PUT', {scope: policy.scope, disabled}), `Permissions saved for ${agent}. A new access request is required.`);
+  });
+  return form;
 }
 
 function browserGrant(item, policy) {
@@ -123,34 +173,42 @@ async function loadBrowsers(context) {
   list('browser-policies', configured, 'No browsers configured. Set GATEWAY_BROWSER_CONFIG on the Gateway host.', ([agent, policy]) => {
     const item = element('li');
     const details = element('details');
-    details.append(element('summary', `${agent} · ${browserModes[policy.mode]} · ${policy.site_id}`), browserPolicy(policy));
+    const editable = policy.mode === 'personal' && Array.isArray(policy.disabled);
+    details.append(element('summary', `${agent} · ${browserModes[policy.mode]} · ${policy.site_id}${editable ? ' · Edit permissions' : ''}`),
+      editable ? browserEditor(agent, policy) : browserPolicy(policy));
     item.append(details);
     return item;
   });
   $('browser-status').textContent = '';
 }
 
-async function decideBrowser(item, decision) {
+function decideBrowser(item, decision) {
+  return changeBrowser('/v1/browser/access/' + encodeURIComponent(item.fingerprint),
+    sendJson('POST', {revision: item.revision, decision}),
+    decision === 'approve' ? `Access approved for ${item.workload}.` : `Access removed for ${item.workload}.`);
+}
+
+async function changeBrowser(path, options, message) {
   const context = session;
   if (context?.role !== 'owner' || changingBrowser) return;
   changingBrowser = true;
   const status = $('browser-status');
   let saved = false;
   try {
-    await api(context, '/v1/browser/access/' + encodeURIComponent(item.fingerprint),
-      sendJson('POST', {revision: item.revision, decision}));
+    await api(context, path, options);
     if (session !== context) return;
     saved = true;
     await loadBrowsers(context);
     if (session === context) {
-      status.textContent = decision === 'approve' ? `Access approved for ${item.workload}.` : `Access removed for ${item.workload}.`;
+      status.textContent = message;
       $('browser-refresh').focus();
     }
   } catch (error) {
     if (session === context) {
       $('browser-grants').replaceChildren();
       $('browser-counts').replaceChildren();
-      status.textContent = saved ? 'Decision saved. Refresh browsers to see the latest grants.'
+      $('browser-policies').replaceChildren();
+      status.textContent = saved ? 'Changes saved. Refresh browsers to see the latest grants.'
         : error.message + ' Refresh browsers to check the current state.';
     }
   } finally {

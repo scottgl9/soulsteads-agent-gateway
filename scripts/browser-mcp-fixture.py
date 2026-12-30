@@ -2,7 +2,7 @@
 """Exercise a real Gateway binary, mTLS MCP client, and sandboxed Chromium on loopback."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -513,7 +513,11 @@ def main():
                      workloads={allowed[2]: "fixture-reader", denied[2]: "other-reader",
                                 alternate_leaf[2]: "fixture-reader"})
         sock = root / "sock" / "worker.sock"
-        mapping = config("browser", workloads={"fixture-reader": {"site_id": "fixture", "worker_socket": str(sock)}})
+        other_sock = root / "sock" / "other.sock"
+        mapping = config("browser", workloads={
+            "fixture-reader": {"site_id": "fixture", "worker_socket": str(sock)},
+            "other-reader": {"site_id": "other", "worker_socket": str(other_sock)},
+        })
         gateway = config("gateway", routes={"read": {"method": "GET", "url": "https://localhost.localdomain/read"}},
                          agents={"fixture-reader": ["read"], "other-reader": ["read"]})
         with socket.socket() as admin_slot, socket.socket() as agent_slot:
@@ -528,10 +532,14 @@ def main():
                                  "GATEWAY_AGENT_BIND": f"127.0.0.1:{agent}",
                                  "GATEWAY_OPERATOR_DB": str(root / "operator.sqlite"),
                                  "GATEWAY_BROWSER_CONFIG": mapping, "GATEWAY_TLS_CONFIG": tls}
-            with child([str(args.gateway), gateway], root, gateway_env,
-                       (b"browser-fixture-ready",)) as broker, \
-                    child([shutil.which("node") or "node", str(WORKER)], root, worker_env) as worker:
+            with ExitStack() as children:
+                worker = children.enter_context(child([shutil.which("node") or "node", str(WORKER)], root, worker_env))
                 await_ready(worker, lambda: stat.S_ISSOCK(sock.stat().st_mode))
+                other_worker = children.enter_context(child([shutil.which("node") or "node", str(WORKER)],
+                                                            root, worker_env | {"BROWSER_WORKER_SOCKET": str(other_sock)}))
+                await_ready(other_worker, lambda: stat.S_ISSOCK(other_sock.stat().st_mode))
+                broker = children.enter_context(child([str(args.gateway), gateway], root, gateway_env,
+                                                      (b"browser-fixture-ready",)))
 
                 def listening():
                     with socket.create_connection(("127.0.0.1", agent), timeout=0.2):
@@ -545,6 +553,17 @@ def main():
                 if args.codex:
                     exercise_codex(args.codex, root, env, agent, ca, allowed)
                 exercise_revocation(admin, agent, ca, allowed, token, grants[allowed[2]])
+                # A misconfigured replacement must never receive the first workload's commands.
+                sock.rename(sock.with_suffix(".original"))
+                sock.symlink_to(other_sock)
+                client = Mcp(agent, ca, allowed)
+                try:
+                    client.initialize()
+                    status, rpc = client.request("tools/call", {"name": "open", "arguments": {"site_id": "fixture"}})
+                    expect(status == 200 and ("error" in rpc or rpc.get("result", {}).get("isError")),
+                           "a changed worker process received an approved workload's browser")
+                finally:
+                    client.connection.close()
     print("Browser MCP fixture passed: direct and stdio mTLS, Chromium actions, approval and revocation.")
 
 

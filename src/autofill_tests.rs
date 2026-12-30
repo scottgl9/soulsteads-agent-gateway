@@ -301,6 +301,19 @@ async fn signed_in_mcp(
         .iter()
         .map(|v| v["name"].as_str().unwrap())
         .collect();
+    let call = async |name: &str, arguments: Value| {
+        let wire = send("tools/call", json!({"name":name,"arguments":arguments}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let result = rpc(&wire);
+        result["result"]["content"][0]["text"]
+            .as_str()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+    };
     let args = if personal {
         assert!(
             names.contains(&"publish")
@@ -312,22 +325,9 @@ async fn signed_in_mcp(
             body(api(admin, "GET", "/v1/browser/policies", Some(owner), None).await).await;
         assert_eq!(
             summary["worker"]["publish"]["announce"]["request"],
-            json!({"message":["Released"]})
+            json!({"message":["Released","Updated"]})
         );
         assert!(!summary.to_string().contains("browser.sock"));
-        let call = async |name: &str, arguments: Value| {
-            let wire = send("tools/call", json!({"name":name,"arguments":arguments}))
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap();
-            let result = rpc(&wire);
-            result["result"]["content"][0]["text"]
-                .as_str()
-                .map(|s| serde_json::from_str::<Value>(s).unwrap())
-        };
         let opened = call("open", json!({"site_id":"fixture"})).await.unwrap();
         let id = &opened["browser_id"];
         assert!(id.is_string());
@@ -384,7 +384,13 @@ async fn signed_in_mcp(
             call("publish", publish.clone()).await.unwrap(),
             json!({"ok":true})
         );
-        assert!(call("publish", publish).await.is_none());
+        assert_eq!(
+            call("publish", publish.clone()).await.unwrap(),
+            json!({"receipt":{"operation_id":"operation-number-4","state":"succeeded","status":200}})
+        );
+        let mut changed = publish;
+        changed["payload"]["message"] = json!("Updated");
+        assert!(call("publish", changed).await.is_none());
         assert_eq!(site.publications.load(Ordering::Relaxed), 1);
         let rules = json!({"revision":0,"agents":{"worker":{"mode":"denylist","rules":[
             {"action":"deny","methods":["GET"],"path":"/search"},
@@ -452,6 +458,103 @@ async fn signed_in_mcp(
     );
     assert_eq!(site.resolutions.load(Ordering::Relaxed), resolutions + 1);
     if let Some(worker) = worker {
+        let policies =
+            async || body(api(admin, "GET", "/v1/browser/policies", Some(owner), None).await).await;
+        let original = policies().await;
+        let path = "/v1/browser/policies/worker";
+        let disabled = json!([
+            "autofill:form",
+            "follow:articles",
+            "pages:guide",
+            "publish:announce",
+            "search"
+        ]);
+        let edit = json!({"scope":original["worker"]["scope"], "disabled":disabled});
+        assert!(
+            !api(admin, "PUT", path, None, Some(edit.clone()))
+                .await
+                .status()
+                .is_success()
+        );
+        let mut invalid = edit.clone();
+        invalid["disabled"] = json!(["publish:unknown"]);
+        assert_eq!(
+            api(admin, "PUT", path, Some(owner), Some(invalid))
+                .await
+                .status(),
+            400
+        );
+        assert_eq!(
+            api(admin, "PUT", path, Some(owner), Some(edit.clone()))
+                .await
+                .status(),
+            204
+        );
+        assert_eq!(
+            api(admin, "PUT", path, Some(owner), Some(edit))
+                .await
+                .status(),
+            409
+        );
+        let updated = policies().await;
+        assert_ne!(updated["worker"]["scope"], original["worker"]["scope"]);
+        assert_eq!(updated["worker"]["disabled"], disabled);
+        assert_eq!(read().send().await.unwrap().status(), 401);
+
+        let pending = client
+            .post(format!("{origin}/v1/browser/access"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#"{"site_id":"fixture"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pending.status(), 201);
+        let pending: Value = serde_json::from_str(&pending.text().await.unwrap()).unwrap();
+        assert_eq!(pending["scope"], updated["worker"]["scope"]);
+        let approve = api(
+            admin,
+            "POST",
+            &format!("/v1/browser/access/{pin}"),
+            Some(owner),
+            Some(json!({"decision":"approve","revision":pending["revision"]})),
+        )
+        .await;
+        assert_eq!(approve.status(), 200);
+        assert!(
+            call(
+                "navigate",
+                json!({"browser_id":args["browser_id"],"page":"redirect"})
+            )
+            .await
+            .is_none()
+        );
+        let opened = call("open", json!({"site_id":"fixture"})).await.unwrap();
+        assert_eq!(opened["pages"], json!(["redirect"]));
+        assert_eq!(opened["publish"], json!([]));
+        assert_eq!(opened["autofill"], json!([]));
+        let id = &opened["browser_id"];
+        assert!(
+            call("navigate", json!({"browser_id":id,"page":"guide"}))
+                .await
+                .is_none()
+        );
+        assert!(
+            call("click", json!({"browser_id":id,"element_ref":"article"}))
+                .await
+                .is_none()
+        );
+        let catalog = rpc(&send("tools/list", json!({}))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap());
+        let tools = catalog["result"]["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|tool| matches!(
+            tool["name"].as_str(),
+            Some("publish" | "autofill" | "search")
+        )));
         worker.abort();
     }
     task.abort();
@@ -522,7 +625,7 @@ async fn exercise_vault(personal: bool) {
     let mut cfg = settings(&socket);
     if personal {
         cfg["routes"]["announce"] = json!({"method":"POST","url":format!("https://{HOST}/announce"),"approval":"off",
-            "data_policy":{"request":{"message":["Released"]},"response":{"ok":[true]}}});
+            "data_policy":{"request":{"message":["Released","Updated"]},"response":{"ok":[true]}}});
         cfg["agents"]["worker"]
             .as_array_mut()
             .unwrap()

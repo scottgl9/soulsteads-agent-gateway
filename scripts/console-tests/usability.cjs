@@ -110,6 +110,10 @@ window.fetch = async (url) => {
   assert.doesNotMatch(browserReview.textContent, /fixture-response-value|fixture-private-value|fixture-private-label/);
   assert.match(browserReview.textContent, /Released/);
 
+  window.fixtureBrowserPolicy.disabled = ['publish:announce','autofill:status'];
+  const restricted = evaluate('browserPolicy(window.fixtureBrowserPolicy)');
+  assert.doesNotMatch(restricted.textContent, /Released|Vault response scope/);
+  assert.match(restricted.textContent, /Publish · announceDisabled/);
   await evaluate('loadConnectedAccounts(session)');
   const guide = doc.querySelector('#connected-account-list a');
   assert.equal(guide.textContent, 'Set up connected accounts');

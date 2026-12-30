@@ -13,11 +13,13 @@ use axum::{
     extract::{Path, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -38,6 +40,10 @@ pub(crate) fn initialize(store: &Store) -> Result<(), &'static str> {
             state TEXT NOT NULL CHECK(state IN ('pending','active','revoked')),
             revision INTEGER NOT NULL CHECK(revision>=1),
             expires_at INTEGER NOT NULL CHECK(expires_at>=0)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS browser_controls (
+            workload TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision>=1),
+            disabled TEXT NOT NULL
         ) STRICT;",
         )
         .map_err(|_| "cannot initialize browser access table")
@@ -90,6 +96,40 @@ fn fetch(db: &Connection, pin: &Fingerprint) -> Result<Option<Entry>, StatusCode
     .map_err(|_| UNAVAILABLE)
 }
 
+#[derive(Default)]
+pub(crate) struct Controls {
+    revision: i64,
+    pub(crate) disabled: BTreeSet<String>,
+}
+
+impl Controls {
+    fn scope(&self, base: &str) -> String {
+        if self.revision == 0 || !base.contains('@') {
+            base.to_owned()
+        } else {
+            format!("{base}@{}", self.revision)
+        }
+    }
+}
+
+pub(crate) fn controls(db: &Connection, workload: &str) -> Result<Controls, StatusCode> {
+    let row = db
+        .query_row(
+            "SELECT revision,disabled FROM browser_controls WHERE workload=?",
+            [workload],
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|_| UNAVAILABLE)?;
+    let Some((revision, disabled)) = row else {
+        return Ok(Controls::default());
+    };
+    Ok(Controls {
+        revision,
+        disabled: serde_json::from_str(&disabled).map_err(|_| UNAVAILABLE)?,
+    })
+}
+
 pub(crate) fn require(
     store: &Store,
     identity: &Identity,
@@ -100,10 +140,11 @@ pub(crate) fn require(
         return Err(UNAVAILABLE);
     }
     let current = now()?;
+    let scope = controls(&db, &identity.agent)?.scope(site_id);
     fetch(&db, &identity.fingerprint())?
         .filter(|entry| {
             entry.workload == identity.agent.as_ref()
-                && entry.scope == site_id
+                && entry.scope == scope
                 && entry.state == "active"
                 && entry.expires_at > current
         })
@@ -116,13 +157,16 @@ fn receipt(entry: Entry, status: StatusCode) -> Response {
     no_store((status, Extension(resource), Json(entry)).into_response())
 }
 
-async fn input<T: serde::de::DeserializeOwned>(request: Request) -> Result<T, StatusCode> {
+async fn input<T: serde::de::DeserializeOwned>(
+    request: Request,
+    limit: usize,
+) -> Result<T, StatusCode> {
     if !is_json(request.headers()) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let bytes = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        read_body(request.into_body(), 2048),
+        read_body(request.into_body(), limit),
     )
     .await
     .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
@@ -142,7 +186,7 @@ async fn request_access(
     request: Request,
 ) -> Response {
     let result = async {
-        let requested: Requested = input(request).await?;
+        let requested: Requested = input(request, 2048).await?;
         let workload = identity.agent.as_ref();
         let scope = config.site_for(workload).ok_or(StatusCode::FORBIDDEN)?;
         if scope.split('@').next() != Some(requested.site_id.as_str()) {
@@ -156,6 +200,7 @@ async fn request_access(
         if crate::governance::suspended(&tx, "workload", workload)? {
             return Err(StatusCode::FORBIDDEN);
         }
+        let scope = controls(&tx, workload)?.scope(scope);
         let pin = identity.fingerprint();
         let previous = fetch(&tx, &pin)?;
         let current = now()?;
@@ -224,7 +269,7 @@ async fn decide(State(app): State<App>, Path(raw): Path<String>, request: Reques
         let headers = request.headers().clone();
         app.authorize_provider_owner(&headers)?;
         let pin = decode_pin(&raw).ok_or(StatusCode::NOT_FOUND)?;
-        let update: Update = input(request).await?;
+        let update: Update = input(request, 2048).await?;
         let _gate = app.browser_access_gate.write().await;
         app.authorize_provider_owner(&headers)?;
         let store = app.accounts.as_deref().ok_or(StatusCode::NOT_FOUND)?;
@@ -240,11 +285,12 @@ async fn decide(State(app): State<App>, Path(raw): Path<String>, request: Reques
                 if crate::operations::held_db(&tx)? {
                     return Err(UNAVAILABLE);
                 }
-                if app
+                let base = app
                     .browser_policies
                     .get()
                     .and_then(|p| p[&entry.workload]["scope"].as_str())
-                    != Some(&entry.scope)
+                    .ok_or(StatusCode::FORBIDDEN)?;
+                if controls(&tx, &entry.workload)?.scope(base) != entry.scope
                     || !app.agents.contains_key(&entry.workload)
                     || crate::governance::suspended(&tx, "workload", &entry.workload)?
                 {
@@ -282,20 +328,94 @@ async fn policies(State(app): State<App>, headers: axum::http::HeaderMap) -> Res
     if let Err(status) = app.authorize_provider_owner(&headers) {
         return error_response(status);
     }
-    no_store(
-        Json(
-            app.browser_policies
-                .get()
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({})),
-        )
-        .into_response(),
-    )
+    let result = (|| {
+        let mut policies = app
+            .browser_policies
+            .get()
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let store = app.accounts.as_deref().ok_or(StatusCode::NOT_FOUND)?;
+        let db = store.connection()?;
+        for (name, policy) in policies.as_object_mut().ok_or(UNAVAILABLE)? {
+            if policy["mode"] == "personal" {
+                let current = controls(&db, name)?;
+                policy["scope"] =
+                    json!(current.scope(policy["scope"].as_str().ok_or(UNAVAILABLE)?));
+                policy["disabled"] = json!(current.disabled);
+            }
+        }
+        Ok(no_store(Json(policies).into_response()))
+    })();
+    result.unwrap_or_else(error_response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyUpdate {
+    scope: String,
+    disabled: BTreeSet<String>,
+}
+
+async fn update_policy(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    let result = async {
+        let headers = request.headers().clone();
+        app.authorize_provider_owner(&headers)?;
+        let update: PolicyUpdate = input(request, 128 * 1024).await?;
+        let policy = app.browser_policies.get()
+            .and_then(|p| p.get(&name))
+            .filter(|p| p["mode"] == "personal")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let base = policy["scope"].as_str().ok_or(UNAVAILABLE)?;
+        let _gate = app.browser_access_gate.write().await;
+        app.authorize_provider_owner(&headers)?;
+        let store = app.accounts.as_deref().ok_or(StatusCode::NOT_FOUND)?;
+        let mut db = store.connection()?;
+        let tx = db.transaction().map_err(|_| UNAVAILABLE)?;
+        let previous = controls(&tx, &name)?;
+        if previous.scope(base) != update.scope {
+            return Err(StatusCode::CONFLICT);
+        }
+        for key in &update.disabled {
+            let known = match key.split_once(':') {
+                Some((kind @ ("pages" | "follow" | "publish" | "autofill"), item)) => {
+                    policy[kind].get(item).is_some()
+                }
+                _ => key == "search" && !policy["search"].is_null(),
+            };
+            if !known {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        }
+        if update.disabled != previous.disabled {
+            let revision = previous.revision.checked_add(1).ok_or(UNAVAILABLE)?;
+            let disabled = serde_json::to_string(&update.disabled).map_err(|_| UNAVAILABLE)?;
+            tx.execute(
+                "INSERT INTO browser_controls VALUES(?,?,?)
+                 ON CONFLICT(workload) DO UPDATE SET revision=excluded.revision,disabled=excluded.disabled",
+                params![name, revision, disabled],
+            ).map_err(|_| UNAVAILABLE)?;
+            // Neither a pending review nor an old browser handle can cross an edit.
+            tx.execute(
+                "UPDATE browser_access SET state='revoked', revision=revision+1, expires_at=?
+                 WHERE workload=? AND state!='revoked'",
+                params![now()?, name],
+            ).map_err(|_| UNAVAILABLE)?;
+        }
+        tx.commit().map_err(|_| UNAVAILABLE)?;
+        let resource = crate::audit::Resource(format!("browser-policy/{name}"));
+        Ok(no_store((StatusCode::NO_CONTENT, Extension(resource)).into_response()))
+    }.await;
+    result.unwrap_or_else(error_response)
 }
 
 pub(crate) fn owner_routes() -> Router<App> {
     Router::new()
         .route("/v1/browser/policies", get(policies))
+        .route("/v1/browser/policies/{workload}", put(update_policy))
         .route("/v1/browser/access", get(list))
         .route("/v1/browser/access/{fingerprint}", post(decide))
 }

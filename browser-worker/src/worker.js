@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { lstat, chmod, unlink } from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
+import { readFile, lstat, chmod, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
@@ -36,8 +37,18 @@ function capPayload(payload) {
   return { ...payload, text, refs };
 }
 
+// The personal launcher creates a fresh Linux network namespace. Check both
+// unnumbered interfaces and local addresses, including loopback, before use.
+async function requireOfflineNetwork() {
+  const devices = (await readFile('/proc/self/net/dev', 'utf8')).trim().split('\n').slice(2);
+  if (devices.length !== 1 || !/^\s*lo:/.test(devices[0]) || Object.keys(networkInterfaces()).length) {
+    throw new Error('personal workers require an offline network namespace');
+  }
+}
+
 export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOCKET, startUrl = process.env.BROWSER_START_URL, personal = process.env.BROWSER_PERSONAL === '1' } = {}) {
   if (!socketPath || personal === Boolean(startUrl)) throw new Error('worker configuration missing');
+  if (personal) await requireOfflineNetwork();
   socketPath = resolve(socketPath);
   const { href: fixedUrl, origin } = personal ? {} : validateStartUrl(startUrl);
   const maxBody = personal ? 6 * MAX_HTML + 4096 : MAX_BODY;
@@ -97,6 +108,7 @@ export async function createWorker({ socketPath = process.env.BROWSER_WORKER_SOC
   const open = async () => {
     await dispose();
     const thisGeneration = generation;
+    if (personal) await requireOfflineNetwork();
     browser = await chromium.launch({ headless: true, chromiumSandbox: true, executablePath: process.env.BROWSER_CHROMIUM_PATH || undefined,
       timeout: 15000, args: ['--disable-background-networking', '--disable-component-update', '--no-first-run'] });
     context = await browser.newContext({

@@ -4,6 +4,6 @@
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
-  "scripts": { "test": "node --test test/*.test.js", "start": "node src/worker.js" },
+  "scripts": { "test": "node --test test/*.test.js", "start": "node src/worker.js", "start:personal": "BROWSER_PERSONAL=1 unshare --user --map-current-user --net node src/worker.js" },
   "dependencies": { "playwright": "1.66.0" }
 }

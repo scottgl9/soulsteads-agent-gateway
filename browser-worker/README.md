@@ -29,14 +29,15 @@ The socket parent must already be a real, owner-owned, private directory; startu
 
 ## Personal mode
 
-Use a separate, network-isolated worker for each workload. Give only Gateway and the worker access to the private socket directory. From `browser-worker/`, after installing dependencies, run the following in an environment with no network egress and with `BROWSER_START_URL` unset.
+Use a separate, network-isolated worker for each workload. Give only Gateway and the worker access to the private socket directory. On Linux with unprivileged user namespaces and util-linux installed, unset `BROWSER_START_URL`. From `browser-worker/`, run the offline launcher after installing dependencies.
 
 ```sh
-BROWSER_PERSONAL=1 \
 BROWSER_WORKER_SOCKET='/run/gateway-browser/researcher/control.sock' \
 BROWSER_CHROMIUM_PATH='/usr/bin/chromium' \
-npm start
+npm run start:personal
 ```
+
+The launcher uses `unshare --user --map-current-user --net` to give the worker and Chromium a fresh network namespace with loopback down. The worker checks Linux network devices and addresses before listening and before launching Chromium. It refuses a namespace with additional interfaces or assigned addresses. Grant no network administration capabilities or inherited network sockets. Keep the workload in a separate sandbox with access only to Gateway. If the launcher fails, check namespace support and the permissions on the socket directory.
 
 Configure [personal browser policy](../docs/browser.md#set-up-a-personal-browser) on Gateway. Personal workers accept `open_personal` in place of `open`. Only Gateway supplies the `render` operation with `base` and `html` after a permitted fetch. The document limit is 256 KiB, with up to 1,540 KiB for the escaped envelope. Link clicks return a private `link` suggestion for Gateway to validate. Chromium runs offline with scripts disabled, blocked requests and no credential injection. Keep independent OS network isolation in place.
 

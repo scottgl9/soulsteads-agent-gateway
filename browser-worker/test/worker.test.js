@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { request } from 'node:http';
 import { fileURLToPath } from 'node:url';
-import { validateStartUrl } from '../src/worker.js';
+import { createWorker, validateStartUrl } from '../src/worker.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 let scratch, caFile, keyFile, certFile, site, destination, destinationHits = 0, startUrl, destinationUrl, worker, socketPath, out = '';
@@ -129,7 +129,6 @@ test('rejects concurrent control requests instead of queueing authority', async 
 });
 
 test('does not create a missing socket parent before refusing unsafe configuration', async () => {
-  const { createWorker } = await import('../src/worker.js');
   const missing = join(scratch, 'must-not-be-created', 'control.sock');
   await assert.rejects(createWorker({ socketPath: missing, startUrl }));
   await assert.rejects(lstat(join(scratch, 'must-not-be-created')), error => error.code === 'ENOENT');
@@ -162,7 +161,9 @@ test('accepts a gateway-sized JSON body after maximum JSON escaping', async () =
 
 test('personal browsers render offline and return links to Gateway without contacting sites', async () => {
   const path = join(scratch, 'personal.sock');
-  const personal = spawn(process.execPath, [join(here, '..', 'src', 'worker.js')], {
+  // The fixture namespace has live loopback services. A personal worker must refuse it.
+  await assert.rejects(createWorker({ socketPath: path, personal: true, startUrl: '' }), /offline network namespace/);
+  const personal = spawn('unshare', ['--user', '--map-current-user', '--net', process.execPath, join(here, '..', 'src', 'worker.js')], {
     cwd: scratch, env: { ...process.env, HOME: scratch, TMPDIR: '/proc/self/cwd/t',
       BROWSER_WORKER_SOCKET: path, BROWSER_PERSONAL: '1', BROWSER_START_URL: '',
       BROWSER_CHROMIUM_PATH: process.env.BROWSER_CHROMIUM_PATH || '/usr/sbin/chromium' }

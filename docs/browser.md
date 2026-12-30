@@ -21,7 +21,7 @@ The default interactive Playwright worker is for public or synthetic site conten
 Give each agent its own workload identity and private worker. Gateway fetches approved public HTML and search results. Chromium renders the document offline. A click on a link asks Gateway to check the destination again. Typing edits the local page only. Public posting and vault login use separate named Gateway operations.
 
 1. Configure [workload mTLS](operator-console.md#agent-requested-workload-enrollment), a managed operator database and an existing workload such as `researcher`. Deny direct network access to the workload and to Chromium independently. Only the Gateway process needs upstream access.
-2. Start one [personal worker](../browser-worker/README.md#personal-mode) per workload, using a different private Unix socket for each.
+2. On Linux, start one [personal worker](../browser-worker/README.md#personal-mode) per workload, using a different private Unix socket for each. Start all workers before Gateway. Gateway checks that every socket belongs to a distinct process and rechecks its peer credentials before sending a command. Restart Gateway after replacing a worker. Use direct worker sockets and ensure their process IDs are visible to Gateway.
 3. Set `GATEWAY_BROWSER_CONFIG` to an operator-owned file on the Gateway host. Replace the illustrative destinations with controlled sites that return UTF-8 HTML without JavaScript or redirects. Restart Gateway after editing the file.
 
 ```json
@@ -45,6 +45,14 @@ Give each agent its own workload identity and private worker. Gateway fetches ap
 ```
 
 4. [Request and approve access](#approve-and-revoke-access) with `site_id` set to `research`. Connect to the workload MCP endpoint. Call `open(site_id="research")` to start a blank browser. Use its `browser_id` with `navigate` and `page="guide"`, or with `search` and `query="release notes"`. Expect the URL without any search query, visible text and element refs. A different query such as `private notes` should be denied before any request goes out. Close the handle when finished.
+
+### Restrict a personal browser
+
+Open **Agent browsers → Configured browsers → Edit permissions**. Select the pages, link directories, search, publication routes and vault reads the workload may use. Permissions are additive. Check for overlap, since a permitted link directory can still include a page you removed from direct navigation. Choose **Save permissions** and confirm. Changes revoke that workload’s pending and active grants. Request access again and verify the new permissions before approval.
+
+The host configuration sets the maximum permissions. The operator database retains restrictions by workload and permission name across restarts. To change a URL, search pattern or data contract, edit the host configuration and restart Gateway.
+
+Owners using the API can read `GET /v1/browser/policies` and send `PUT /v1/browser/policies/{workload}` with the current `scope` and the complete `disabled` list. For example, use `{"scope":"<current scope>","disabled":["search","publish:announce"]}` to disable those two permissions. The other keys are `pages:<name>`, `follow:<name>` and `autofill:<route>`. A successful save returns HTTP 204. If you get HTTP 409, refresh and review the current policy before editing again.
 
 ### Decide what can leave the browser
 
@@ -71,9 +79,9 @@ For example, to allow one release notice, define this route under `routes` in th
 }
 ```
 
-Add `"publish": ["announce"]` inside `personal`. After approval, the agent can call `publish` with the browser ID, route name, a unique `operation_id` and `payload` set to `{"message":"Released"}`. Other values and extra fields fail the route contract. Use 16–64 ASCII letters, digits, underscores or hyphens for the operation ID. After an uncertain outcome check **Operation receipts** before attempting another post. Reusing the same ID prevents duplicate dispatch.
+Add `"publish": ["announce"]` inside `personal`. After approval, the agent can call `publish` with the browser ID, route name, a unique `operation_id` and `payload` set to `{"message":"Released"}`. Other values and extra fields fail the route contract. Use 16–64 ASCII letters, digits, underscores or hyphens for the operation ID. After an uncertain outcome check **Operation receipts** before attempting another post. Retrying with the same ID and input returns the stored outcome, for example `{"receipt":{"operation_id":"operation-number-4","state":"succeeded","status":200}}`, without another POST. Reusing the ID with different input fails.
 
-Browser publication requires a fixed POST, closed request and response contracts and automatic execution. Existing review, plugin, credential and rate checks still run. For individual human approval use the ordinary Gateway approval flow outside the browser. A regular route grant can also be used through the proxy with a suitable workload key. Revoking browser access alone does not revoke that grant.
+Browser publication requires a fixed POST, closed request and response contracts and automatic execution. Use anonymous access or an enrolled vault credential. Changing the vault source or authentication method invalidates prior personal browser approval. Other credential types are rejected at startup. Existing review, plugin, credential and rate checks still run. For individual human approval use the ordinary Gateway approval flow outside the browser. A regular route grant can also be used through the proxy with a suitable workload key. Revoking browser access alone does not revoke that grant.
 
 ### Use vault credentials
 

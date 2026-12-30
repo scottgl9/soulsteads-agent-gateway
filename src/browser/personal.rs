@@ -121,8 +121,22 @@ impl Personal {
                     .managed_credential
                     .as_ref()
                     .and_then(|m| m.binding.as_ref());
+                // Only vault bindings identify both the credential source and how it is
+                // injected. Never derive an approval from a resolved secret.
+                if binding.is_none()
+                    && (route.authorization.is_some()
+                        || route.credential.is_some()
+                        || route.managed_credential.is_some()
+                        || route.openbao_credential.is_some()
+                        || route.oauth_provider.is_some())
+                {
+                    return Err(
+                        "browser publication requires anonymous access or a bound vault credential",
+                    );
+                }
                 let summary = json!({"destination":route.url, "request":route.data_policy.request,
-                    "response":route.data_policy.response, "vault_binding":binding.map(|b| &b.id)});
+                    "response":route.data_policy.response, "vault_binding":binding.map(|b| &b.id),
+                    "authentication":binding.map_or("Anonymous", |b| b.authentication)});
                 if items.insert(name.clone(), summary).is_some() {
                     return Err("duplicate browser operation");
                 }
@@ -266,7 +280,11 @@ mod tests {
     use crate::browser::BrowserConfig;
 
     fn app(message: &str) -> App {
-        let config = json!({
+        authenticated_app(message, None)
+    }
+
+    fn authenticated_app(message: &str, auth: Option<Value>) -> App {
+        let mut config = json!({
             "domains":{"deny":["blocked.example.com"]},
             "routes":{
                 "announce":{"method":"POST","url":"https://news.example.com/post","approval":"off",
@@ -276,10 +294,14 @@ mod tests {
             },
             "agents":{"worker":["announce","unchecked"]}
         });
+        if let Some(auth) = auth {
+            config["credentials"] = json!({"publisher":{"host":"news.example.com","auth":auth}});
+            config["routes"]["announce"]["credential"] = json!("publisher");
+        }
         App::new(
             serde_json::from_value(config).unwrap(),
             b"synthetic-personal-browser-admin-key",
-            |_| None,
+            |name| (name == "GATEWAY_UPSTREAM_API_TOKEN").then(|| "synthetic-secret".into()),
         )
         .unwrap()
     }
@@ -332,6 +354,36 @@ mod tests {
         let mut config: BrowserConfig = serde_json::from_value(config).unwrap();
         let first = config.validate(&app("hello")).unwrap();
         assert_eq!(first, config.validate(&app("hello")).unwrap());
+        let vault = |record: &str, kind: &str| {
+            authenticated_app(
+                "hello",
+                Some(json!({
+                    "kind":"bitwarden", "socket":"/run/vault.sock", "record":record, "inject":{"kind":kind}
+                })),
+            )
+        };
+        let bound = config.validate(&vault("publisher", "bearer")).unwrap();
+        assert_eq!(
+            bound,
+            config.validate(&vault("publisher", "bearer")).unwrap()
+        );
+        assert_ne!(first["worker"]["scope"], bound["worker"]["scope"]);
+        assert_eq!(
+            bound["worker"]["publish"]["announce"]["authentication"],
+            "Bearer token"
+        );
+        assert!(!bound.to_string().contains("publisher"));
+        for changed in [vault("other", "bearer"), vault("publisher", "basic")] {
+            assert_ne!(
+                bound["worker"]["scope"],
+                config.validate(&changed).unwrap()["worker"]["scope"]
+            );
+        }
+        let unbound = authenticated_app(
+            "hello",
+            Some(json!({"kind":"bearer","token_env":"GATEWAY_UPSTREAM_API_TOKEN"})),
+        );
+        assert!(config.validate(&unbound).is_err());
         let second = config.validate(&app("other")).unwrap();
         assert_ne!(first["worker"]["scope"], second["worker"]["scope"]);
         config

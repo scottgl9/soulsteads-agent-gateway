@@ -44,6 +44,8 @@ struct Workload {
     #[serde(deserialize_with = "deserialize_site_id")]
     site_id: String,
     worker_socket: Option<PathBuf>,
+    #[serde(skip)]
+    worker_peer: Option<tokio::net::unix::UCred>,
     signed_in_read: Option<String>,
     #[serde(default)]
     inspect_only: bool,
@@ -62,7 +64,7 @@ impl Workload {
         } else {
             matches!(tool, "open" | "snapshot" | "click" | "type" | "close")
                 || self.personal.as_ref().is_some_and(|policy| match tool {
-                    "navigate" => true,
+                    "navigate" => !policy.pages.is_empty(),
                     "search" => policy.search.is_some(),
                     "publish" => !policy.publish.is_empty(),
                     "autofill" => !policy.autofill.is_empty(),
@@ -183,12 +185,40 @@ impl BrowserService {
             .map_err(|_| denied())
     }
 
-    fn workload(&self, identity: &Identity) -> Result<&Workload, McpError> {
-        self.config
+    fn workload(&self, identity: &Identity) -> Result<Workload, McpError> {
+        let mut slot = self
+            .config
             .workloads
             .get(identity.agent.as_ref())
-            .filter(|slot| slot.worker_socket.is_some())
-            .ok_or_else(denied)
+            .cloned()
+            .ok_or_else(denied)?;
+        if let Some(policy) = &mut slot.personal {
+            let store = self
+                .app
+                .as_ref()
+                .and_then(|app| app.accounts.as_deref())
+                .ok_or_else(denied)?;
+            let db = store.connection().map_err(|_| denied())?;
+            let disabled = crate::browser_access::controls(&db, &identity.agent)
+                .map_err(|_| denied())?
+                .disabled;
+            policy
+                .pages
+                .retain(|name, _| !disabled.contains(&format!("pages:{name}")));
+            policy
+                .follow
+                .retain(|name, _| !disabled.contains(&format!("follow:{name}")));
+            policy
+                .publish
+                .retain(|name| !disabled.contains(&format!("publish:{name}")));
+            policy
+                .autofill
+                .retain(|name| !disabled.contains(&format!("autofill:{name}")));
+            if disabled.contains("search") {
+                policy.search = None;
+            }
+        }
+        Ok(slot)
     }
     async fn call_worker(
         &self,
@@ -204,46 +234,40 @@ impl BrowserService {
         if body.len() > limit {
             return Err(denied());
         }
-        let client = reqwest_unix::Client::builder()
-            .unix_socket(workload.worker_socket.clone().ok_or_else(denied)?)
-            .no_proxy()
-            .redirect(reqwest_unix::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| denied())?;
-        let response = client
-            .post("http://localhost/v1/control")
-            .header(reqwest_unix::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
+        let bytes = tokio::time::timeout(Duration::from_secs(5), async {
+            // Verify the peer of the very connection that receives the request.
+            // A path lookup alone cannot protect against socket replacement.
+            let socket = tokio::net::UnixStream::connect(
+                workload.worker_socket.as_ref().ok_or_else(denied)?,
+            )
             .await
             .map_err(|_| denied())?;
-        if !response.status().is_success() {
-            return Err(denied());
-        }
-        if response
-            .content_length()
-            .is_some_and(|n| n > MAX_RESPONSE as u64)
-        {
-            return Err(denied());
-        }
-        if response
-            .headers()
-            .get(reqwest_unix::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_none_or(|v| v.split(';').next() != Some("application/json"))
-        {
-            return Err(denied());
-        }
-        let mut stream = response.bytes_stream();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk = chunk.map_err(|_| denied())?;
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE {
+            if socket.peer_cred().map_err(|_| denied())?
+                != workload.worker_peer.ok_or_else(denied)?
+            {
                 return Err(denied());
             }
-            bytes.extend_from_slice(&chunk);
-        }
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
+                    .await
+                    .map_err(|_| denied())?;
+            tokio::spawn(connection);
+            let request = axum::http::Request::post("/v1/control")
+                .header("host", "localhost")
+                .header("connection", "close")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .map_err(|_| denied())?;
+            let response = sender.send_request(request).await.map_err(|_| denied())?;
+            if !response.status().is_success() || !crate::is_json(response.headers()) {
+                return Err(denied());
+            }
+            crate::read_body(axum::body::Body::new(response.into_body()), MAX_RESPONSE)
+                .await
+                .map_err(|_| denied())
+        })
+        .await
+        .map_err(|_| denied())??;
         let parsed: WorkerResponse = serde_json::from_slice(&bytes).map_err(|_| denied())?;
         if parsed.text.as_ref().is_some_and(|s| s.len() > MAX_TEXT)
             || parsed.refs.as_ref().is_some_and(|refs| {
@@ -344,6 +368,28 @@ impl BrowserService {
 }
 
 impl BrowserConfig {
+    pub(crate) async fn bind_workers(&mut self) -> std::io::Result<()> {
+        let mut workers = std::collections::HashSet::new();
+        for slot in self.workloads.values_mut() {
+            let Some(path) = &slot.worker_socket else {
+                continue;
+            };
+            let socket = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::UnixStream::connect(path),
+            )
+            .await??;
+            let peer = socket.peer_cred()?;
+            if !peer.pid().is_some_and(|pid| pid > 0 && workers.insert(pid)) {
+                return Err(std::io::Error::other(
+                    "each browser workload requires a distinct verifiable worker process",
+                ));
+            }
+            slot.worker_peer = Some(peer);
+        }
+        Ok(())
+    }
+
     pub(crate) fn site_for(&self, workload: &str) -> Option<&str> {
         self.workloads
             .get(workload)
@@ -371,7 +417,7 @@ impl BrowserConfig {
                 ));
                 policy
             } else if let Some(name) = &slot.signed_in_read {
-                json!({"mode":"signed_in_read","route":name,"destination":app.routes[name].url})
+                json!({"mode":"signed_in_read","route":name,"destination":app.routes[name].url,"response":app.routes[name].data_policy.response})
             } else {
                 json!({"mode":if slot.inspect_only {"inspect_only"} else {"fixed"}})
             };
@@ -552,7 +598,7 @@ impl Tools {
         } else {
             WorkerRequest::Open {}
         };
-        let result = match self.service.call_worker(workload, request).await {
+        let result = match self.service.call_worker(&workload, request).await {
             Ok(result) => result,
             Err(error) => {
                 self.service.unbind(&browser_id);
@@ -615,7 +661,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Publish approved JSON via a named POST route. Use a unique operation_id (16–64 letters, digits, underscores or hyphens). Never retry with a new ID."
+        description = "Publish approved JSON via a named POST route. Use a unique operation_id (16–64 letters, digits, underscores or hyphens). Identical retries return a receipt with operation_id, state and status. Never retry with a new ID."
     )]
     async fn publish(
         &self,
@@ -725,7 +771,7 @@ impl Tools {
         let personal = || workload.personal.as_ref().ok_or_else(denied);
         let target = match action {
             Action::Worker(request) => {
-                let result = service.call_worker(workload, request).await?;
+                let result = service.call_worker(&workload, request).await?;
                 if closing {
                     service.unbind(id);
                     return Ok(output(json!({"closed":true})));
@@ -770,7 +816,7 @@ impl Tools {
             base: base.clone(),
             html,
         };
-        let result = service.call_worker(workload, request).await?;
+        let result = service.call_worker(&workload, request).await?;
         Ok(output(
             json!({"url":base,"text":result.text,"refs":result.refs}),
         ))
@@ -802,12 +848,7 @@ impl ServerHandler for Tools {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let identity = caller(&ctx)?;
-        let workload = self
-            .service
-            .config
-            .workloads
-            .get(identity.agent.as_ref())
-            .ok_or_else(denied)?;
+        let workload = self.service.workload(&identity)?;
         let tools = self
             .tool_router
             .list_all()
@@ -948,6 +989,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_binding_rejects_aliases_and_multiple_sockets_in_one_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let alias = dir.path().join("alias");
+        let _first = tokio::net::UnixListener::bind(&a).unwrap();
+        let _second = tokio::net::UnixListener::bind(&b).unwrap();
+        std::os::unix::fs::symlink(&a, &alias).unwrap();
+        for other in [alias, b] {
+            let mut config: BrowserConfig = serde_json::from_value(json!({"workloads":{
+                "alice":{"site_id":"fixture","worker_socket":a},
+                "bob":{"site_id":"fixture","worker_socket":other}
+            }}))
+            .unwrap();
+            assert!(config.bind_workers().await.is_err());
+            config.workloads.remove("bob");
+            config.bind_workers().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn worker_control_uses_the_fixed_unix_http_protocol() {
         let socket =
             std::env::temp_dir().join(format!("gateway-browser-{}.sock", std::process::id()));
@@ -988,6 +1050,13 @@ mod tests {
                 &Workload {
                     site_id: "pinned".into(),
                     worker_socket: Some(socket.clone()),
+                    worker_peer: Some(
+                        tokio::net::UnixStream::connect(&socket)
+                            .await
+                            .unwrap()
+                            .peer_cred()
+                            .unwrap(),
+                    ),
                     signed_in_read: None,
                     inspect_only: false,
                     personal: None,

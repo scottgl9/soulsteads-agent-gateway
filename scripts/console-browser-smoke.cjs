@@ -206,10 +206,20 @@ async function stopGateway(process) {
     await page.getByText('No browser access requests.').waitFor();
     const grant = {workload:'browser-worker', fingerprint:'ac'.repeat(32), site_id:'research',
       scope:'research@fixture', revision:1, state:'pending', expires_at:Math.floor(Date.now()/1000)+900};
+    let disabled = [];
+    let policyScope = grant.scope;
+    await page.route('**/v1/browser/policies/browser-worker', route => {
+      assert.equal(route.request().method(), 'PUT');
+      const edit = route.request().postDataJSON();
+      assert.deepEqual(edit, {scope:policyScope,disabled:['publish:announce']});
+      disabled = edit.disabled;
+      policyScope += '@1';
+      return route.fulfill({status:204});
+    });
     await page.route('**/v1/browser/policies', route => route.fulfill({json:{'browser-worker':{
-      site_id:'research', scope:grant.scope, mode:'personal', pages:{guide:'https://docs.example.com/guide'}, follow:{articles:'https://docs.example.com/articles/'},
+      site_id:'research', scope:policyScope, disabled, mode:'personal', pages:{guide:'https://docs.example.com/guide'}, follow:{articles:'https://docs.example.com/articles/'},
       search:{url:'https://docs.example.com/search', parameter:'q', query_pattern:'release notes|roadmap'},
-      publish:{announce:{destination:'https://news.example.com/updates', request:{message:['Released']}, response:{ok:[true], label:['fixture-private-publication-value']}}},
+      publish:{announce:{authentication:'Bearer token', vault_binding:'fixture', destination:'https://news.example.com/updates', request:{message:['Released']}, response:{ok:[true], label:['fixture-private-publication-value']}}},
       autofill:{status:{destination:'https://docs.example.com/status', response:{account:{object:{name:['fixture-private-read-value']}}}}}
     }}}));
     const stale = {...grant, fingerprint:'ef'.repeat(32), scope:'research@previous', state:'active'};
@@ -246,6 +256,26 @@ async function stopGateway(process) {
     await page.getByRole('button',{name:'Revoke access',exact:true}).click();
     await waitStatus(page, 'browser-status', 'Access removed');
     await page.setViewportSize({width:1365,height:900});
+    const editor = page.locator('#browser-policies');
+    await editor.getByText(/Edit permissions/).click();
+    const publishing = editor.getByRole('checkbox',{name:'Publish · announce'});
+    const save = editor.getByRole('button',{name:'Save permissions'});
+    assert(await save.isDisabled());
+    await publishing.uncheck();
+    assert(await save.isEnabled());
+    assert.match(await editor.innerText(), /Vault · Bearer token/);
+    await axe(page, 'browser policy editor');
+    await page.screenshot({path:join(artifacts, 'console-browser-editor.png'), fullPage:true});
+    await page.setViewportSize({width:360,height:800});
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    confirm(page);
+    await save.click();
+    await waitStatus(page, 'browser-status', 'Permissions saved');
+    await editor.getByText(/Edit permissions/).click();
+    assert(!(await publishing.isChecked()));
+    assert(await save.isDisabled());
+    await page.setViewportSize({width:1365,height:900});
+    await page.unroute('**/v1/browser/policies/browser-worker');
     await page.unroute('**/v1/browser/policies');
     await page.unroute('**/v1/browser/access');
     await page.unroute('**/v1/browser/access/*');

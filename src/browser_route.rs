@@ -63,7 +63,8 @@ pub(crate) async fn execute(
     if app.mode(&identity.agent, route) != crate::policy::Mode::Auto {
         return Err(StatusCode::FORBIDDEN);
     }
-    let action = if publication.is_some() {
+    let publishing = publication.is_some();
+    let action = if publishing {
         "browser.publish"
     } else {
         "browser.signed_in_read"
@@ -107,6 +108,16 @@ pub(crate) async fn execute(
             .body(body)
             .map_err(|_| UNAVAILABLE)?;
         let response = crate::forward(app, route, request).await?;
+        // A provider conflict cannot supply a local response extension.
+        if publishing
+            && let Some(receipt) = response
+                .extensions()
+                .get::<crate::operations::ReplayReceipt>()
+        {
+            permit.require(app, Some(identity))?;
+            app.require_workload_active(&identity.agent)?;
+            return Ok(serde_json::json!({"receipt":receipt}));
+        }
         if !response.status().is_success() || !crate::is_json(response.headers()) {
             return Err(StatusCode::BAD_GATEWAY);
         }

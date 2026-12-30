@@ -127,6 +127,13 @@ fn receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
     })
 }
 
+#[derive(Clone, Serialize)]
+pub(crate) struct ReplayReceipt {
+    operation_id: String,
+    state: String,
+    status: Option<u16>,
+}
+
 pub(crate) struct Mutation {
     pub(crate) id: String,
     binding: [u8; 32],
@@ -172,7 +179,19 @@ impl Mutation {
         match result {
             Some((record, binding)) if binding == self.binding => {
                 // The workload sees the outcome only. Reconciliation evidence is operator-only.
-                Ok(Some((StatusCode::CONFLICT,Json(serde_json::json!({"operation_id":self.id,"state":record.state,"status":record.status}))).into_response()))
+                let receipt = ReplayReceipt {
+                    operation_id: self.id.clone(),
+                    state: record.state,
+                    status: record.status,
+                };
+                Ok(Some(
+                    (
+                        StatusCode::CONFLICT,
+                        axum::Extension(receipt.clone()),
+                        Json(receipt),
+                    )
+                        .into_response(),
+                ))
             }
             Some(_) => Err(StatusCode::CONFLICT),
             None => Ok(None),
