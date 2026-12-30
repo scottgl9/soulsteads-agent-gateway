@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { createWorker, validateStartUrl } from '../src/worker.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
+let fieldChange;
 let scratch, caFile, keyFile, certFile, site, destination, destinationHits = 0, startUrl, destinationUrl, worker, socketPath, out = '';
 
 before(async () => {
@@ -27,8 +28,23 @@ before(async () => {
   destination.listen(0, '127.0.0.1'); await once(destination, 'listening');
   destinationUrl = `https://localhost:${destination.address().port}/other`;
   site = createServer(tls, (req, res) => {
+    if (fieldChange && req.url === '/change') {
+      fieldChange.trigger.promise.then(() => res.end());
+      return;
+    }
+    if (fieldChange && req.url === '/changed') {
+      fieldChange.done.resolve();
+      res.end();
+      return;
+    }
     if (req.url !== '/') { res.writeHead(404).end(); return; }
-    res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><title>fixture</title><label for="q">Search</label><input id="q"><button id="go" onclick="document.querySelector('#result').textContent=document.querySelector('#q').value">Go</button><p id="result"></p><a href="${destinationUrl}">Other destination</a><p>${'é'.repeat(9000)}</p><script>setTimeout(() => { document.querySelector('#q').type = 'password'; }, 700)</script>`);
+    const mutation = fieldChange ? `<input aria-label="Second"><script>
+      fetch('/change').then(() => {
+        document.querySelectorAll('input').forEach(input => { input.type = 'password'; });
+        return fetch('/changed');
+      });
+    </script>` : '';
+    res.writeHead(200, { 'content-type': 'text/html' }).end(`<!doctype html><title>fixture</title><label for="q">Search</label><input id="q"><button id="go" onclick="document.querySelector('#result').textContent=document.querySelector('#q').value">Go</button><p id="result"></p><a href="${destinationUrl}">Other destination</a><p>${'é'.repeat(9000)}</p>${mutation}`);
   });
   site.listen(0, '127.0.0.1'); await once(site, 'listening');
   startUrl = `https://localhost:${site.address().port}/`;
@@ -134,13 +150,20 @@ test('does not create a missing socket parent before refusing unsafe configurati
   await assert.rejects(lstat(join(scratch, 'must-not-be-created')), error => error.code === 'ENOENT');
 });
 
-test('rejects typing when the referenced field becomes sensitive after snapshot', async () => {
+test('rejects typing and clicking when referenced fields become sensitive after snapshot', {timeout: 20000}, async t => {
+  // Change the page only after both refs exist. A timer here races the initial
+  // snapshot on busy hosts and affects unrelated tests using the same site.
+  fieldChange = {trigger: Promise.withResolvers(), done: Promise.withResolvers()};
+  t.after(() => { fieldChange.trigger.resolve(); fieldChange = undefined; });
   const snapshot = await call({ op: 'open' });
-  const input = snapshot.refs.find(x => x.role === 'textbox' && x.name === 'Search');
-  assert.ok(input);
-  await new Promise(resolve => setTimeout(resolve, 900));
-  await assert.rejects(call({ op: 'click', ref: input.ref }), e => e.status === 409);
-  await assert.rejects(call({ op: 'type', ref: input.ref, text: 'must not be entered' }), e => e.status === 409);
+  const [first, second] = ['Search', 'Second'].map(name =>
+    snapshot.refs.find(x => x.role === 'textbox' && x.name === name));
+  assert.ok(first && second);
+  fieldChange.trigger.resolve();
+  await fieldChange.done.promise;
+  // Each refusal discards its ref, so use a separate live ref for each action.
+  await assert.rejects(call({ op: 'click', ref: first.ref }), e => e.status === 409);
+  await assert.rejects(call({ op: 'type', ref: second.ref, text: 'must not be entered' }), e => e.status === 409);
 });
 
 test('accepts the gateway UTF-8 input ceiling and rejects one byte over', async () => {
