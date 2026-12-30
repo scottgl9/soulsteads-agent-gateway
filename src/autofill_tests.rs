@@ -566,6 +566,7 @@ async fn vault_autofill_requires_enrollment_and_keeps_all_login_material_upstrea
     exercise_vault(false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn personal_browser_enforces_search_publication_and_autofill_policy() {
     exercise_vault(true).await;

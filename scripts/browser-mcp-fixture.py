@@ -473,6 +473,78 @@ def exercise_revocation(admin_port, agent_port, ca, leaf, token, revision):
         admin.close()
 
 
+def worker_control(path, **operation):
+    """Use the private test socket only to seed or inspect synthetic offline documents."""
+    connection = HTTPConnection("localhost")
+    try:
+        connection.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.sock.settimeout(15)
+        connection.sock.connect(str(path))
+        status, body = exchange(connection, "/v1/control", operation)
+        expect(status == 200, "offline control fixture failed")
+        return body
+    finally:
+        connection.close()
+
+
+def exercise_worker_lifetime(admin, agent, ca, token, allowed, other, personal, restart, sock, other_sock):
+    owner = HTTPConnection("127.0.0.1", admin, timeout=10)
+    fixed = Mcp(agent, ca, allowed)
+    offline = Mcp(agent, ca, other)
+    try:
+        status, pending = exchange(offline.connection, "/v1/browser/access", {"site_id": "other"})
+        expect(status == 201, "second workload could not request access")
+        status, grant = exchange(owner, "/v1/browser/access/" + other[2],
+                                 {"decision": "approve", "revision": pending["revision"]}, token)
+        expect(status == 200 and grant["state"] == "active", "second workload approval failed")
+        fixed.initialize()
+        offline.initialize()
+        first = fixed.tool("open", site_id="fixture")["browser_id"]
+        second = offline.tool("open", site_id="other")["browser_id"]
+        doc = {"op": "render", "base": "https://docs.example.com/guide", "html": "<p>offline original</p>"}
+        worker_control(other_sock, **doc)
+        expect(offline.tool("snapshot", browser_id=second)["text"] == "offline original",
+               "personal Chromium did not render the synthetic document")
+        snapshot = {"name": "snapshot", "arguments": {"browser_id": second}}
+
+        # Both workers have live pages and support snapshot. Redirecting an active
+        # handle to another live process must fail, even with the same UID.
+        original = other_sock.with_suffix(".original")
+        other_sock.rename(original)
+        other_sock.symlink_to(sock)
+        try:
+            status, rpc = offline.request("tools/call", snapshot)
+            expect(status == 200 and ("error" in rpc or rpc.get("result", {}).get("isError")),
+                   "personal handle reached another workload's live page")
+        finally:
+            other_sock.unlink()
+            original.rename(other_sock)
+        expect(offline.tool("snapshot", browser_id=second)["text"] == "offline original",
+               "original process did not retain its page")
+
+        # Replace the actual worker at the original pathname. Prove the new
+        # process works in isolation before testing rejection through Gateway.
+        personal.terminate()
+        expect(personal.wait(timeout=12) == 0 and not other_sock.exists(), "personal worker did not shut down")
+        restart()
+        worker_control(other_sock, op="open_personal")
+        doc["html"] = "<p>offline replacement</p>"
+        expect(worker_control(other_sock, **doc)["text"] == "offline replacement",
+               "replacement Chromium did not render its own page")
+        for method, params in [("tools/call", snapshot), ("tools/list", {})]:
+            status, rpc = offline.request(method, params)
+            expect(status == 200 and ("error" in rpc or rpc.get("result", {}).get("isError")),
+                   "Gateway admitted a replacement after the original worker exited")
+        expect("browser-fixture-ready" in fixed.tool("snapshot", browser_id=first)["text"],
+               "replacing the personal worker interrupted another workload")
+        fixed.tool("close", browser_id=first)
+        worker_control(other_sock, op="close")
+    finally:
+        owner.close()
+        fixed.connection.close()
+        offline.connection.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gateway", type=lambda value: Path(value).resolve(strict=True))
@@ -516,7 +588,8 @@ def main():
         other_sock = root / "sock" / "other.sock"
         mapping = config("browser", workloads={
             "fixture-reader": {"site_id": "fixture", "worker_socket": str(sock)},
-            "other-reader": {"site_id": "other", "worker_socket": str(other_sock)},
+            "other-reader": {"site_id": "other", "worker_socket": str(other_sock),
+                             "personal": {"pages": {"guide": "https://docs.example.com/guide"}}},
         })
         gateway = config("gateway", routes={"read": {"method": "GET", "url": "https://localhost.localdomain/read"}},
                          agents={"fixture-reader": ["read"], "other-reader": ["read"]})
@@ -535,9 +608,17 @@ def main():
             with ExitStack() as children:
                 worker = children.enter_context(child([shutil.which("node") or "node", str(WORKER)], root, worker_env))
                 await_ready(worker, lambda: stat.S_ISSOCK(sock.stat().st_mode))
-                other_worker = children.enter_context(child([shutil.which("node") or "node", str(WORKER)],
-                                                            root, worker_env | {"BROWSER_WORKER_SOCKET": str(other_sock)}))
-                await_ready(other_worker, lambda: stat.S_ISSOCK(other_sock.stat().st_mode))
+
+                def start_personal():
+                    offline_env = env | {"BROWSER_CHROMIUM_PATH": args.chromium, "BROWSER_PERSONAL": "1",
+                                         "BROWSER_WORKER_SOCKET": str(other_sock)}
+                    command = ["unshare", "--user", "--map-current-user", "--net",
+                               shutil.which("node") or "node", str(WORKER)]
+                    process = children.enter_context(child(command, root, offline_env))
+                    await_ready(process, lambda: stat.S_ISSOCK(other_sock.stat().st_mode))
+                    return process
+
+                other_worker = start_personal()
                 broker = children.enter_context(child([str(args.gateway), gateway], root, gateway_env,
                                                       (b"browser-fixture-ready",)))
 
@@ -553,18 +634,10 @@ def main():
                 if args.codex:
                     exercise_codex(args.codex, root, env, agent, ca, allowed)
                 exercise_revocation(admin, agent, ca, allowed, token, grants[allowed[2]])
-                # A misconfigured replacement must never receive the first workload's commands.
-                sock.rename(sock.with_suffix(".original"))
-                sock.symlink_to(other_sock)
-                client = Mcp(agent, ca, allowed)
-                try:
-                    client.initialize()
-                    status, rpc = client.request("tools/call", {"name": "open", "arguments": {"site_id": "fixture"}})
-                    expect(status == 200 and ("error" in rpc or rpc.get("result", {}).get("isError")),
-                           "a changed worker process received an approved workload's browser")
-                finally:
-                    client.connection.close()
-    print("Browser MCP fixture passed: direct and stdio mTLS, Chromium actions, approval and revocation.")
+                exercise_worker_lifetime(admin, agent, ca, token, allowed, denied, other_worker,
+                                         start_personal, sock, other_sock)
+    print("Browser MCP fixture passed: mTLS, Chromium actions, approval, revocation, "
+          "live worker separation and offline process replacement refusal.")
 
 
 if __name__ == "__main__":

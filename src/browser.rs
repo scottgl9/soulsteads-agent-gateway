@@ -45,7 +45,7 @@ struct Workload {
     site_id: String,
     worker_socket: Option<PathBuf>,
     #[serde(skip)]
-    worker_peer: Option<tokio::net::unix::UCred>,
+    worker_peer: Option<Arc<WorkerPeer>>,
     signed_in_read: Option<String>,
     #[serde(default)]
     inspect_only: bool,
@@ -53,6 +53,64 @@ struct Workload {
     personal: Option<Personal>,
     #[serde(skip)]
     scope: Option<String>,
+}
+
+#[derive(Debug)]
+struct WorkerPeer {
+    credentials: tokio::net::unix::UCred,
+    #[cfg(target_os = "linux")]
+    lifetime: std::os::fd::OwnedFd,
+}
+
+impl WorkerPeer {
+    async fn bind(path: &Path) -> std::io::Result<Self> {
+        let socket = tokio::net::UnixStream::connect(path).await?;
+        let credentials = socket.peer_cred()?;
+        let peer = Self {
+            credentials,
+            #[cfg(target_os = "linux")]
+            lifetime: {
+                use rustix::process::{Pid, PidfdFlags, pidfd_open};
+                let pid = credentials
+                    .pid()
+                    .filter(|pid| *pid > 0)
+                    .and_then(Pid::from_raw)
+                    .ok_or_else(|| std::io::Error::other("browser worker PID unavailable"))?;
+                pidfd_open(pid, PidfdFlags::empty())?
+            },
+        };
+        // Reconnect after acquiring the process handle. Check liveness *after*
+        // reading the new connection's credentials, both here and on every call.
+        let confirm = tokio::net::UnixStream::connect(path).await?;
+        if !peer.matches(&confirm) {
+            return Err(std::io::Error::other(
+                "browser worker identity changed during startup",
+            ));
+        }
+        Ok(peer)
+    }
+
+    fn matches(&self, socket: &tokio::net::UnixStream) -> bool {
+        socket
+            .peer_cred()
+            .is_ok_and(|cred| cred == self.credentials)
+            && self.alive()
+    }
+
+    fn alive(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            // A pidfd remains readable after exit even when the PID is recycled.
+            let mut fds = [PollFd::new(&self.lifetime, PollFlags::IN)];
+            matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // Legacy fixed-site workers use the platform's Unix peer credentials.
+            true
+        }
+    }
 }
 
 impl Workload {
@@ -192,6 +250,13 @@ impl BrowserService {
             .get(identity.agent.as_ref())
             .cloned()
             .ok_or_else(denied)?;
+        // A personal browser can also perform Gateway-only actions, including
+        // publishing. Do not admit a new action after its worker has exited.
+        if slot.worker_socket.is_some()
+            && !slot.worker_peer.as_ref().is_some_and(|peer| peer.alive())
+        {
+            return Err(denied());
+        }
         if let Some(policy) = &mut slot.personal {
             let store = self
                 .app
@@ -242,8 +307,10 @@ impl BrowserService {
             )
             .await
             .map_err(|_| denied())?;
-            if socket.peer_cred().map_err(|_| denied())?
-                != workload.worker_peer.ok_or_else(denied)?
+            if !workload
+                .worker_peer
+                .as_ref()
+                .is_some_and(|peer| peer.matches(&socket))
             {
                 return Err(denied());
             }
@@ -374,18 +441,23 @@ impl BrowserConfig {
             let Some(path) = &slot.worker_socket else {
                 continue;
             };
-            let socket = tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::net::UnixStream::connect(path),
-            )
-            .await??;
-            let peer = socket.peer_cred()?;
-            if !peer.pid().is_some_and(|pid| pid > 0 && workers.insert(pid)) {
+            if slot.personal.is_some() && !cfg!(target_os = "linux") {
+                return Err(std::io::Error::other(
+                    "personal browser workers require Linux process handles",
+                ));
+            }
+            let peer =
+                tokio::time::timeout(Duration::from_secs(3), WorkerPeer::bind(path)).await??;
+            if !peer
+                .credentials
+                .pid()
+                .is_some_and(|pid| pid > 0 && workers.insert(pid))
+            {
                 return Err(std::io::Error::other(
                     "each browser workload requires a distinct verifiable worker process",
                 ));
             }
-            slot.worker_peer = Some(peer);
+            slot.worker_peer = Some(Arc::new(peer));
         }
         Ok(())
     }
@@ -1009,6 +1081,38 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn personal_worker_requires_lifetime_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker");
+        let _worker = tokio::net::UnixListener::bind(&path).unwrap();
+        let mut config: BrowserConfig = serde_json::from_value(json!({"workloads":{
+            "alice":{"site_id":"fixture","worker_socket":path,
+            "personal":{"pages":{"guide":"https://docs.example.com/guide"}}}
+        }}))
+        .unwrap();
+        assert!(config.bind_workers().await.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exited_worker_is_rejected_even_with_matching_peer_credentials() {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        use std::process::{Command, Stdio};
+        let (socket, _listener) = tokio::net::UnixStream::pair().unwrap();
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        // Model PID reuse deterministically. The numeric credentials match the
+        // current connection, while the pinned lifetime ends with the child.
+        let peer = WorkerPeer {
+            credentials: socket.peer_cred().unwrap(),
+            lifetime: pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).unwrap(),
+        };
+        assert!(peer.matches(&socket));
+        assert!(child.wait().unwrap().success());
+        assert!(!peer.matches(&socket));
+    }
+
     #[tokio::test]
     async fn worker_control_uses_the_fixed_unix_http_protocol() {
         let socket =
@@ -1050,13 +1154,7 @@ mod tests {
                 &Workload {
                     site_id: "pinned".into(),
                     worker_socket: Some(socket.clone()),
-                    worker_peer: Some(
-                        tokio::net::UnixStream::connect(&socket)
-                            .await
-                            .unwrap()
-                            .peer_cred()
-                            .unwrap(),
-                    ),
+                    worker_peer: Some(Arc::new(WorkerPeer::bind(&socket).await.unwrap())),
                     signed_in_read: None,
                     inspect_only: false,
                     personal: None,
