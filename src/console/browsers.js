@@ -10,6 +10,20 @@ function resetBrowsers() {
   for (const id of ['browser-counts', 'browser-status', 'browser-grants', 'browser-policies']) $(id).replaceChildren();
 }
 
+// Review the closed response shape, not its configured permitted values or
+// any returned data. Contracts have already been validated by Gateway.
+function responseScope(contract) {
+  function field(rule) {
+    if (Array.isArray(rule)) return [...new Set(rule.map(value => typeof value))].join(' or ');
+    if (rule.object) return fields(rule.object);
+    return {items: field(rule.array.items), max_items: rule.array.max_items};
+  }
+  function fields(rules) {
+    return Object.fromEntries(Object.entries(rules).map(([name, rule]) => [name, field(rule)]));
+  }
+  return contract ? JSON.stringify(fields(contract)) : 'Unavailable';
+}
+
 function browserPolicy(policy) {
   const grid = element('dl');
   grid.className = 'browser-policy';
@@ -27,10 +41,14 @@ function browserPolicy(policy) {
     for (const [name, route] of publish) {
       add(`Publish · ${name}`, `POST ${route.destination}${route.vault_binding ? ' · Vault authentication' : ''}`);
       add('Allowed fields and values', JSON.stringify(route.request));
+      add('Publishing response scope', responseScope(route.response));
     }
     const reads = Object.entries(policy.autofill);
     if (!reads.length) add('Vault reads', 'Disabled');
-    for (const [name, route] of reads) add(`Vault · ${name}`, `GET ${route.destination}`);
+    for (const [name, route] of reads) {
+      add(`Vault · ${name}`, `GET ${route.destination}`);
+      add('Vault response scope', responseScope(route.response));
+    }
   } else if (policy.mode === 'signed_in_read') {
     add(policy.route, `GET ${policy.destination}`);
   } else {

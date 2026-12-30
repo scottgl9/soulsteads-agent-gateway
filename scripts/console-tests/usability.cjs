@@ -90,6 +90,26 @@ window.fetch = async (url) => {
   assert.equal(doc.querySelectorAll('.db-rows .db-rule').length, 10);
   assert.equal(doc.activeElement, doc.querySelectorAll('.db-rows .db-rule')[8]);
 
+  window.fixtureBrowserPolicy = {
+    mode:'personal', site_id:'review', scope:'review@fixture',
+    pages:{guide:'https://example.test/guide'}, follow:{}, search:null,
+    publish:{announce:{destination:'https://example.test/announce', request:{message:['Released']},
+      response:{ok:[true], status:['fixture-response-value']}}},
+    autofill:{status:{destination:'https://example.test/status',
+      response:{account:{object:{name:['fixture-private-value'], active:[true]}},
+        results:{array:{items:{object:{count:[1], label:['fixture-private-label']}}, max_items:3}}}}}
+  };
+  const browserReview = evaluate('browserPolicy(window.fixtureBrowserPolicy)');
+  assert.match(browserReview.textContent, /Publishing response scope/);
+  assert.match(browserReview.textContent, /Vault response scope/);
+  assert.match(browserReview.textContent, /"ok":"boolean"/);
+  assert.match(browserReview.textContent, /"status":"string"/);
+  assert.match(browserReview.textContent, /"account":\{"name":"string","active":"boolean"\}/);
+  assert.match(browserReview.textContent, /"max_items":3/);
+  assert.match(browserReview.textContent, /"count":"number"/);
+  assert.doesNotMatch(browserReview.textContent, /fixture-response-value|fixture-private-value|fixture-private-label/);
+  assert.match(browserReview.textContent, /Released/);
+
   await evaluate('loadConnectedAccounts(session)');
   const guide = doc.querySelector('#connected-account-list a');
   assert.equal(guide.textContent, 'Set up connected accounts');

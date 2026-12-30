@@ -209,8 +209,8 @@ async function stopGateway(process) {
     await page.route('**/v1/browser/policies', route => route.fulfill({json:{'browser-worker':{
       site_id:'research', scope:grant.scope, mode:'personal', pages:{guide:'https://docs.example.com/guide'}, follow:{articles:'https://docs.example.com/articles/'},
       search:{url:'https://docs.example.com/search', parameter:'q', query_pattern:'release notes|roadmap'},
-      publish:{announce:{destination:'https://news.example.com/updates', request:{message:['Released']}}},
-      autofill:{status:{destination:'https://docs.example.com/status'}}
+      publish:{announce:{destination:'https://news.example.com/updates', request:{message:['Released']}, response:{ok:[true], label:['fixture-private-publication-value']}}},
+      autofill:{status:{destination:'https://docs.example.com/status', response:{account:{object:{name:['fixture-private-read-value']}}}}}
     }}}));
     const stale = {...grant, fingerprint:'ef'.repeat(32), scope:'research@previous', state:'active'};
     await page.route('**/v1/browser/access', route => route.fulfill({json:[grant, stale]}));
@@ -228,6 +228,12 @@ async function stopGateway(process) {
     const approveBrowser = page.getByRole('button',{name:'Approve for 1 hour'});
     assert(await approveBrowser.isDisabled());
     await page.locator('#browser-grants').getByText('{"message":["Released"]}').waitFor();
+    const activeReview = page.locator('#browser-grants li').filter({hasText:'pending'});
+    await activeReview.getByText('Publishing response scope',{exact:true}).waitFor();
+    await activeReview.getByText('{"ok":"boolean","label":"string"}',{exact:true}).waitFor();
+    await activeReview.getByText('Vault response scope',{exact:true}).waitFor();
+    await activeReview.getByText('{"account":{"name":"string"}}',{exact:true}).waitFor();
+    assert.doesNotMatch(await activeReview.innerText(),/fixture-private-publication-value|fixture-private-read-value/);
     await axe(page, 'browser access review');
     await page.screenshot({path:join(artifacts, 'console-browsers.png'), fullPage:true});
     await page.setViewportSize({width:360,height:800});
