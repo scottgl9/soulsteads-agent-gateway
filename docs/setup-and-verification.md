@@ -33,8 +33,8 @@ On macOS, use the [per-user launchd setup](../docs/service.md#macos-launchagent)
 ### Native packages
 
 The native workflow qualifies Linux x86-64 and ARM64 and macOS Intel and
-Apple silicon. It runs on pull requests and can be dispatched manually against
-an exact main commit. Each runner checks the extracted executable. Linux
+Apple silicon. Dispatch it manually on `main` with the exact reviewed
+commit as `expected_sha`. Each runner checks the extracted executable. Linux
 runners also install and run their respective Debian package. The collector
 verifies checksums, architecture, notices, and the common source provenance
 before retaining the aggregate in GitHub Actions.
