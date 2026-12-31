@@ -59,6 +59,8 @@ struct RouteConfig {
     data_policy: Option<crate::data_policy::DataPolicy>,
     consequential: Option<crate::governance::Consequential>,
     approval: Option<ApprovalMode>,
+    #[serde(default, deserialize_with = "crate::data_policy::present")]
+    screening: Option<crate::decision::Screening>,
     review: Option<ReviewPolicy>,
     method: String,
     url: String,
@@ -80,6 +82,7 @@ pub(crate) struct Route {
     pub(crate) data_policy: crate::data_policy::DataPolicy,
     pub(crate) approval_required: bool,
     pub(crate) domain_allowed: bool,
+    pub(crate) screening: Option<crate::decision::Screening>,
     pub(crate) review: Option<ReviewPolicy>,
     pub(crate) method: Method,
     pub(crate) url: Url,
@@ -387,6 +390,7 @@ impl Config {
                     || env.starts_with("GATEWAY_TLS_")
                     || env.starts_with("GATEWAY_DECISION_ROUTER_")
                     || env.starts_with("GATEWAY_DECISION_API_")
+                    || env.starts_with("GATEWAY_DECISION_LOCAL_")
                     || env.starts_with("GATEWAY_OPENBAO_")
                     || env.starts_with("GATEWAY_OPERATOR_")
                     || env.starts_with("GATEWAY_OAUTH_")
@@ -432,6 +436,7 @@ impl Config {
                             matches!(mode, ApprovalMode::Required)
                         }),
                     domain_allowed: self.domains.permits(&url),
+                    screening: route.screening,
                     review: route.review,
                     method,
                     url,
