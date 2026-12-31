@@ -752,7 +752,10 @@ async fn forward(
     }
     let limit = if approval_required {
         approval::MAX_APPROVAL_BODY
-    } else if plan.is_some() || review_required || screening.is_some_and(|s| s.pii.is_some()) {
+    } else if plan.is_some_and(|p| p.outbound)
+        || review_required
+        || screening.is_some_and(|s| s.pii.is_some())
+    {
         MAX_REVIEW_BODY
     } else {
         MAX_REQUEST
@@ -1160,12 +1163,80 @@ async fn forward(
         receipt,
         journal.as_ref(),
     )?;
+    let deliver = |response: Response| async {
+        let Some(inbound) = plan.map(|p| &p.inbound).filter(|s| !s.questions.is_empty()) else {
+            return Ok(response);
+        };
+        let recheck = || -> Result<(), StatusCode> {
+            if let Some(permit) = &browser_route {
+                permit.require(app, identity.as_ref())?;
+            }
+            if let Some(identity) = &identity {
+                identity.require(&caller)?;
+            }
+            app.authorize_route(fp, route_name)?;
+            if app.decision_settings.snapshot()?.revision() != decision.revision()
+                || app.mode(&caller, route_name) != mode
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            Ok(())
+        };
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, MAX_REVIEW_BODY)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        recheck()?;
+        let model = decision
+            .final_model(true)
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let start = Instant::now();
+        let verdict = model
+            .content("projected_response", text, &inbound.questions)
+            .await;
+        if let Some(log) = journal.as_ref() {
+            let status = match verdict {
+                Verdict::Clear | Verdict::Audit => StatusCode::OK,
+                Verdict::Flagged => StatusCode::FORBIDDEN,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            };
+            log.review_versioned(
+                format!("response.{}", verdict.label()),
+                status,
+                &format!(
+                    "revision={} elapsed_ms={}",
+                    decision.revision(),
+                    start.elapsed().as_millis()
+                ),
+            )
+            .await?;
+        }
+        recheck()?;
+        match verdict {
+            Verdict::Clear | Verdict::Audit => {
+                Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
+            }
+            Verdict::Flagged => Err(StatusCode::FORBIDDEN),
+            _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    };
+    let compare = || {
+        app.decision_settings.compare(
+            &decision,
+            (&caller, route_name),
+            &payload,
+            review_required,
+            approval_id.is_some(),
+        )
+    };
     if let Some(connected) = connected {
         let body = connected
             .execute(app, fp, route_name, &agent, identity.as_ref())
             .await?;
         drop(admission);
-        return project_response(
+        compare();
+        let projected = project_response(
             StatusCode::OK,
             "application/json",
             body,
@@ -1174,7 +1245,8 @@ async fn forward(
             route_name,
             journal.as_ref(),
         )
-        .await;
+        .await?;
+        return deliver(projected).await;
     }
     let operation = mutation.as_ref().zip(app.accounts.as_deref());
     let _dispatch = operation.map(|(mutation, store)| operations::Dispatch {
@@ -1191,11 +1263,15 @@ async fn forward(
         permit.require(app, identity.as_ref())?;
     }
     let response = outbound.send().await.map_err(upstream_error);
+    compare();
     drop(admission);
     let mut result = match response {
         Ok(response) => read_upstream(response, route, &agent, route_name, journal.as_ref()).await,
         Err(code) => Err(code),
     };
+    if let Ok(response) = result {
+        result = deliver(response).await;
+    }
     if let Some((op, store)) = operation {
         let status = result
             .as_ref()
