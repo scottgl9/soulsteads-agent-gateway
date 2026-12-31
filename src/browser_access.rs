@@ -21,7 +21,6 @@ use serde_json::json;
 use std::{
     collections::BTreeSet,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -47,15 +46,6 @@ pub(crate) fn initialize(store: &Store) -> Result<(), &'static str> {
         ) STRICT;",
         )
         .map_err(|_| "cannot initialize browser access table")
-}
-
-fn now() -> Result<i64, StatusCode> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| UNAVAILABLE)?
-        .as_secs()
-        .try_into()
-        .map_err(|_| UNAVAILABLE)
 }
 
 #[derive(Serialize)]
@@ -139,7 +129,7 @@ pub(crate) fn require(
     if crate::operations::held_db(&db)? {
         return Err(UNAVAILABLE);
     }
-    let current = now()?;
+    let current = crate::unix_seconds()?;
     let scope = controls(&db, &identity.agent)?.scope(site_id);
     fetch(&db, &identity.fingerprint())?
         .filter(|entry| {
@@ -203,7 +193,7 @@ async fn request_access(
         let scope = controls(&tx, workload)?.scope(scope);
         let pin = identity.fingerprint();
         let previous = fetch(&tx, &pin)?;
-        let current = now()?;
+        let current = crate::unix_seconds()?;
         if let Some(entry) = previous.as_ref().filter(|entry| entry.state != "revoked" && entry.expires_at > current) {
             if entry.workload != workload || entry.scope != scope {
                 return Err(StatusCode::CONFLICT);
@@ -279,7 +269,7 @@ async fn decide(State(app): State<App>, Path(raw): Path<String>, request: Reques
         if entry.revision != update.revision {
             return Err(StatusCode::CONFLICT);
         }
-        let current = now()?;
+        let current = crate::unix_seconds()?;
         let (state, expires_at) = match update.decision {
             Decision::Approve if entry.state == "pending" && entry.expires_at > current => {
                 if crate::operations::held_db(&tx)? {
@@ -402,7 +392,7 @@ async fn update_policy(
             tx.execute(
                 "UPDATE browser_access SET state='revoked', revision=revision+1, expires_at=?
                  WHERE workload=? AND state!='revoked'",
-                params![now()?, name],
+                params![crate::unix_seconds()?, name],
             ).map_err(|_| UNAVAILABLE)?;
         }
         tx.commit().map_err(|_| UNAVAILABLE)?;

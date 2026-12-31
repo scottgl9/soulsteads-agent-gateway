@@ -20,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock, RwLockReadGuard},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const PATH: &str = "/v1/workload/enrollment";
@@ -78,7 +77,7 @@ impl Enrollments {
             return Err("stored workload enrollment exceeds its capacity");
         }
         let mut active = Bindings::new();
-        let now = now().map_err(|_| "cannot read system time")?;
+        let now = crate::unix_seconds().map_err(|_| "cannot read system time")?;
         for entry in rows {
             if !crate::valid_name(&entry.agent) {
                 return Err("invalid stored enrollment agent");
@@ -215,15 +214,6 @@ fn fetch(db: &Connection, pin: &Fingerprint) -> Result<Option<Entry>, StatusCode
     .map_err(|_| UNAVAILABLE)
 }
 
-fn now() -> Result<i64, StatusCode> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| UNAVAILABLE)?
-        .as_secs()
-        .try_into()
-        .map_err(|_| UNAVAILABLE)
-}
-
 pub(crate) fn format_pin(pin: &Fingerprint) -> String {
     use std::fmt::Write;
     pin.iter()
@@ -270,7 +260,7 @@ async fn request_enrollment(
         let mut db = store.connection()?;
         let tx = db.transaction().map_err(|_| UNAVAILABLE)?;
         let pin = &peer.pin;
-        let now = now()?;
+        let now = crate::unix_seconds()?;
         let prior = fetch(&tx, pin)?;
         if let Some(entry) = &prior {
             if entry.agent != input.agent || entry.state == EnrolledState::Revoked {
@@ -309,7 +299,7 @@ async fn status(State(app): State<App>, Extension(peer): Extension<EnrollmentPee
             .ok_or(StatusCode::NOT_FOUND)?
             .connection()?;
         let entry = fetch(&db, &peer.pin)?.ok_or(StatusCode::NOT_FOUND)?;
-        Ok(receipt(&entry, now()?, StatusCode::OK))
+        Ok(receipt(&entry, crate::unix_seconds()?, StatusCode::OK))
     })();
     result.unwrap_or_else(error_response)
 }
@@ -327,7 +317,7 @@ async fn read_owner(State(app): State<App>, headers: HeaderMap) -> Response {
             .ok_or(StatusCode::NOT_FOUND)?
             .connection()?;
         let entries = all(&db)?;
-        let now = now()?;
+        let now = crate::unix_seconds()?;
         let enrollments: Vec<_> = entries.iter().map(|entry| entry.summary(now)).collect();
         Ok(no_store(
             Json(serde_json::json!({ "enabled": enabled, "enrollments": enrollments }))
@@ -377,7 +367,7 @@ async fn change(
     let mut db = store.connection()?;
     let tx = db.transaction().map_err(|_| UNAVAILABLE)?;
     let mut entry = fetch(&tx, &pin)?.ok_or(StatusCode::NOT_FOUND)?;
-    let now = now()?;
+    let now = crate::unix_seconds()?;
     if entry.revision != input.revision {
         return Err(StatusCode::CONFLICT);
     }

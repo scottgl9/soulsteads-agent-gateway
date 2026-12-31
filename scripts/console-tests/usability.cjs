@@ -33,12 +33,13 @@ window.fetch = async (url) => {
     case '/v1/auth/status': return json({mode: authModeFixture});
     case '/v1/connections': return json(connections);
     case '/v1/decision-model/preview': return json({
-      model_changed:true, test_required:true, consent_token:'fixture-preview',
+      model_changed:true, test_required:true, consent_token:'a'.repeat(32),
       operations:[{agent:'fixture-agent', operation:'send', mode_before:'auto', mode_after:'auto',
         reviewers:[['https://private.example.test/v1/decisions','local']]}]
     });
     case '/v1/decision-model/test': return json({
-      passed:true, safe:'clear', pii:'flagged', confidential:'flagged', destructive:'flagged'
+      passed:true, safe:'clear', pii:'flagged', confidential:'flagged', destructive:'flagged',
+      local_first:{passed:true, safe:'clear', pii:'flagged', confidential:'flagged', destructive:'flagged'}
     });
     case '/v1/rules/validate': return json({error: 'invalid regex'}, 422);
     case '/v1/rules/history/0':

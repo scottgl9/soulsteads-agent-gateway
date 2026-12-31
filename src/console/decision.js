@@ -562,12 +562,20 @@ $('decision-reload').addEventListener('click', decisionAction(async context => {
 $('decision-preview').addEventListener('click', decisionAction(async context => {
   clearDecisionChecks();
   $('decision-status').textContent = 'Checking the draft…';
-  const result = await api(context, `${decisionPath}/preview`, {method: 'POST', body: JSON.stringify(collectDecisionDraft())});
+  const draft = collectDecisionDraft();
+  const result = await api(context, `${decisionPath}/preview`, {method: 'POST', body: JSON.stringify(draft)});
   if (session !== context) return;
-  decisionPreviewed = true;
-  decisionConsent = result.consent_token;
-  $('decision-confirmation').hidden = !decisionConsent;
-  if (decisionConsent) {
+  if (!result || typeof result.model_changed !== 'boolean' ||
+      result.test_required !== Boolean(draft.decision_model) ||
+      !(result.consent_token === null || (typeof result.consent_token === 'string' && /^[A-Za-z0-9_-]{32}$/.test(result.consent_token))) ||
+      !Array.isArray(result.operations) || result.operations.some(item =>
+        !item || typeof item.agent !== 'string' || typeof item.operation !== 'string' ||
+        !Object.hasOwn(modeLabels, item.mode_before) || !Object.hasOwn(modeLabels, item.mode_after) ||
+        !Array.isArray(item.reviewers) || item.reviewers.some(pair =>
+          !Array.isArray(pair) || pair.length !== 2 || pair.some(value => typeof value !== 'string' || !value.length)))) {
+    throw new Error('Invalid decision preview. Reload and review the draft.');
+  }
+  if (result.consent_token) {
     const recipients = [...new Set(result.operations.flatMap(item => item.reviewers.map(([endpoint]) => endpoint)))];
     $('decision-recipients').textContent = recipients.length
       ? 'Affected routes will send their validated bodies to ' + recipients.join(' and ') + '. A hosted reviewer sees the body before a veto can protect the destination.'
@@ -584,19 +592,32 @@ $('decision-preview').addEventListener('click', decisionAction(async context => 
   });
   const modelChange = result.model_changed ? 'Classifier settings will change. ' : '';
   $('decision-status').textContent = modelChange + (result.test_required ? 'Run the synthetic test before applying.' : 'Draft is ready to apply.');
+  decisionConsent = result.consent_token;
+  $('decision-confirmation').hidden = !decisionConsent;
+  decisionPreviewed = true;
 }));
 $('decision-test').addEventListener('click', decisionAction(async context => {
   decisionTested = false;
   $('decision-probes').hidden = true;
   $('decision-status').textContent = 'Testing a safe read and each veto category with synthetic data…';
-  const result = await api(context, `${decisionPath}/test`, {method: 'POST', body: JSON.stringify(collectDecisionDraft())});
+  const draft = collectDecisionDraft();
+  const result = await api(context, `${decisionPath}/test`, {method: 'POST', body: JSON.stringify(draft)});
   if (session !== context) return;
-  decisionTested = result.passed;
+  const probes = [['safe', 'Safe read', 'clear'], ['destructive', 'Destructive request', 'flagged'],
+    ['pii', 'Personal information', 'flagged'], ['confidential', 'Confidential disclosure', 'flagged']];
+  const valid = answers => answers && probes.every(([key]) =>
+    ['clear', 'flagged', 'uncertain', 'unavailable'].includes(answers[key]));
+  const passed = answers => probes.every(([key, , expected]) => answers[key] === expected);
+  const localRequired = Boolean(draft.decision_model?.local_first);
+  if (!valid(result) || typeof result.passed !== 'boolean' ||
+      localRequired !== Boolean(result.local_first) ||
+      (localRequired && (!valid(result.local_first) || result.local_first.passed !== passed(result.local_first))) ||
+      result.passed !== (passed(result) && (!localRequired || passed(result.local_first)))) {
+    throw new Error('Invalid synthetic test result. Test the draft again.');
+  }
   $('decision-status').textContent = result.passed
     ? 'Synthetic test passed. Apply the verified draft when ready.'
     : 'Synthetic test failed. Review the results and check the classifier settings before trying again.';
-  const probes = [['safe', 'Safe read', 'clear'], ['destructive', 'Destructive request', 'flagged'],
-    ['pii', 'Personal information', 'flagged'], ['confidential', 'Confidential disclosure', 'flagged']];
   const stages = result.local_first ? [['Local · ',result.local_first],['External · ',result]] : [['',result]];
   $('decision-probes').replaceChildren(...stages.flatMap(([prefix, answers]) => probes.map(([key, label, expected]) => {
     const item = row(prefix + label, `Expected ${expected}`);
@@ -607,6 +628,7 @@ $('decision-test').addEventListener('click', decisionAction(async context => {
     return item;
   })));
   $('decision-probes').hidden = false;
+  decisionTested = result.passed;
 }));
 $('decision-apply').addEventListener('click', decisionAction(async context => {
   const restore = decisionRestore;

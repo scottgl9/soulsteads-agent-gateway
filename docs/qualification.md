@@ -8,7 +8,7 @@ Choose a test based on what you need to prove. Fixture, native package, managed 
 
 ## GitHub Actions checks
 
-The [CI workflow](../.github/workflows/ci.yml) runs on pull requests targeting `main`, on pushes to `main`, and on manual dispatch. It includes these checks:
+Pull requests run the [Linux preflight](../.github/workflows/preflight.yml), including `./validate.sh --quick`. Run `./validate.sh` locally before review. For full qualification, dispatch the [CI workflow](../.github/workflows/ci.yml) manually on the reviewed revision.
 
 - **Rust and fixtures** checks formatting, runs locked Rust tests and Clippy with warnings denied, builds the gateway, and runs the Bitwarden, installer, audit, recovery and embedded-console DOM checks with disposable state.
 - **macOS native tests** runs locked Rust tests, builds the gateway, tests recovery fixtures and validates the LaunchAgent in a disposable home.

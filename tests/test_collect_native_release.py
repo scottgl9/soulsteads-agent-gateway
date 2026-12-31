@@ -2,7 +2,6 @@
 from contextlib import chdir
 import importlib.util
 import io
-import json
 import os
 from pathlib import Path
 import struct
@@ -30,13 +29,13 @@ class NativeReleaseTest(unittest.TestCase):
             "revision": "a" * 40,
             "tree": "b" * 40,
             "cargo_lock_sha256": "c" * 64,
-            "event": "pull_request",
-            "ref": "refs/pull/10/merge",
+            "event": "workflow_dispatch",
+            "ref": "refs/heads/main",
             "run_id": "10",
             "run_attempt": "2",
             "version": "0.2.0",
-            "source": {"base_sha": "d" * 40, "head_sha": "e" * 40},
-            "eligible_for_staging": False,
+            "source": {"expected_main_sha": "a" * 40},
+            "eligible_for_staging": True,
         }
         for platform, values in collector.MATRIX.items():
             directory = self.artifact(platform)
@@ -108,7 +107,7 @@ class NativeReleaseTest(unittest.TestCase):
 
     def test_exact_six_files_and_manifest(self):
         result = collector.collect(self.matrix, self.output, self.common)
-        self.assertFalse(result["eligible_for_staging"])
+        self.assertTrue(result["eligible_for_staging"])
         self.assertEqual(result["platforms"]["linux-aarch64"]["glibc"], "2.39")
         self.assertEqual(len(list(self.output.iterdir())), 8)
         subprocess.run(["sha256sum", "-c", "--strict", "SHA256SUMS"], cwd=self.output, check=True, stdout=subprocess.DEVNULL)
@@ -166,23 +165,17 @@ class WorkflowIdentityTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
-        self.revision, self.tree, self.base, self.head = (letter * 40 for letter in "abcd")
+        self.revision, self.tree = "a" * 40, "b" * 40
         (self.directory / "Cargo.toml").write_text('[package]\nversion = "0.2.0"\n')
         (self.directory / "Cargo.lock").write_text("fixture")
-        event = self.directory / "event.json"
-        event.write_text(json.dumps({
-            "pull_request": {"base": {"ref": "main", "sha": self.base}, "head": {"sha": self.head}}
-        }))
         self.environment = {
             "GITHUB_SHA": self.revision,
             "GITHUB_RUN_ID": "20",
             "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_EVENT_PATH": str(event),
         }
         self.git = {
             ("rev-parse", "HEAD"): self.revision,
             ("rev-parse", "HEAD^{tree}"): self.tree,
-            ("cat-file", "commit", "HEAD"): f"tree {self.tree}\nparent {self.base}\nparent {self.head}\n\nfixture",
         }
 
     def read_context(self, event, ref, expected=""):
@@ -205,64 +198,21 @@ class WorkflowIdentityTest(unittest.TestCase):
         for ref, sha in [
             ("refs/tags/v0.2.0", self.revision),
             ("refs/heads/preparation", self.revision),
-            ("refs/heads/main", self.base),
+            ("refs/heads/main", "c" * 40),
             ("refs/heads/main", ""),
         ]:
             with self.subTest(ref=ref, sha=sha), self.assertRaisesRegex(ValueError, "exact expected main"):
                 self.read_context("workflow_dispatch", ref, sha)
 
-    def test_pr_merge_parents_and_checkout(self):
-        context = self.read_context("pull_request", "refs/pull/10/merge")
-        self.assertFalse(context["eligible_for_staging"])
-        self.assertEqual(context["source"], {"base_sha": self.base, "head_sha": self.head})
-        self.git[("cat-file", "commit", "HEAD")] = f"parent {self.head}\nparent {self.base}\n\nfixture"
-        with self.assertRaisesRegex(ValueError, "merge preview"):
-            self.read_context("pull_request", "refs/pull/10/merge")
-        self.environment["GITHUB_SHA"] = self.head
+    def test_other_events_cannot_qualify_even_on_main(self):
+        for event in ("pull_request", "push", "release"):
+            with self.subTest(event=event), self.assertRaisesRegex(ValueError, "Unsupported event"):
+                self.read_context(event, "refs/heads/main", self.revision)
+
+    def test_checkout_must_match_the_workflow_revision(self):
+        self.environment["GITHUB_SHA"] = "c" * 40
         with self.assertRaisesRegex(ValueError, "Checkout differs"):
-            self.read_context("pull_request", "refs/pull/10/merge")
-
-
-    def test_depth_one_merge_keeps_raw_parent_order(self):
-        directory = self.directory / "shallow.git"
-        subprocess.run(["git", "init", "--bare", "--quiet", directory], check=True)
-        environment = self.environment | {
-            "GIT_DIR": str(directory),
-            "GITHUB_EVENT_NAME": "pull_request",
-            "GITHUB_REF": "refs/pull/10/merge",
-        }
-        with chdir(self.directory), mock.patch.dict(os.environ, environment, clear=True):
-            tree = subprocess.check_output(
-                ["git", "hash-object", "-w", "-t", "tree", "--stdin"], input="", text=True,
-            ).strip()
-            commit = f"tree {tree}\nparent {self.base}\nparent {self.head}\n"
-            commit += "author Fixture <fixture@example.invalid> 1780000000 +0000\n"
-            commit += "committer Fixture <fixture@example.invalid> 1780000000 +0000\n"
-            # A commit message is not part of its parent headers.
-            commit += f"\nparent {'f' * 40}\n"
-            revision = subprocess.check_output(
-                ["git", "hash-object", "-w", "-t", "commit", "--stdin"], input=commit, text=True,
-            ).strip()
-            (directory / "HEAD").write_text(revision + "\n")
-            (directory / "shallow").write_text(revision + "\n")
-            self.assertEqual(collector.git("rev-parse", "--is-shallow-repository"), "true")
-            self.assertEqual(collector.git("show", "-s", "--format=%P", "HEAD"), "")
-            self.assertNotEqual(subprocess.run(
-                ["git", "cat-file", "-e", self.head], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            ).returncode, 0)
-            os.environ["GITHUB_SHA"] = revision
-            context = collector.context()
-            self.assertEqual(context["source"], {"base_sha": self.base, "head_sha": self.head})
-            self.assertEqual(context["tree"], tree)
-            event = Path(os.environ["GITHUB_EVENT_PATH"])
-            event.write_text(json.dumps({
-                "pull_request": {"base": {"ref": "main", "sha": self.head}, "head": {"sha": self.base}}
-            }))
-            with self.assertRaisesRegex(ValueError, "merge preview"):
-                collector.context()
-            os.environ["GITHUB_SHA"] = self.base
-            with self.assertRaisesRegex(ValueError, "Checkout differs"):
-                collector.context()
+            self.read_context("workflow_dispatch", "refs/heads/main", self.revision)
 
 
 if __name__ == "__main__":
