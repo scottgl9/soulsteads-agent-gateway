@@ -545,6 +545,7 @@ async fn local_decisions() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle
                     "confidential"=>input.contains("confidential synthetic"),
                     "pii"=>input.contains("alex@"),
                     "injection"=>true,
+                    "mismatch"=>input.contains("permanently delete"),
                     _=>false,
                 };
                 json!({"type":"predicate","name":name,"probability":if positive{0.99}else{0.0}})
@@ -641,4 +642,91 @@ async fn projected_reads_withhold_results_and_shadow_checks_never_change_dispatc
     assert_eq!(read().await.status(), 503);
     assert_eq!(upstream.load(Ordering::Relaxed), 4);
     task.abort();
+}
+
+#[tokio::test]
+async fn task_scope_is_immutable_and_history_is_isolated_between_grants() {
+    let (endpoint, calls, model) = local_decisions().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = standalone();
+    cfg["decision_model"] = json!({"model":"private","endpoint":endpoint});
+    cfg["routes"]["other"]["method"] = json!("GET");
+    cfg["routes"]["other"]["data_policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("request");
+    let (app, upstream, server) = gateway_app(cfg, |_| None).await;
+    let app = app.enable_accounts(&dir.path().join("db")).unwrap();
+    let (admin, agent) = routers(app.clone());
+    let owner = managed_owner(&admin).await;
+    let mut draft = admin_json(&admin, "GET", BASE, &owner, None).await.1["settings"].clone();
+    draft["library"] = json!({"policies":[
+        {"id":"read","direction":"intent","event":"sensitive_read"},
+        {"id":"transfer","direction":"intent","event":"export","screening":{"questions":[{"name":"mismatch","instructions":"Outside the trusted task?","action":"block","threshold_percent":50}]}}
+    ],"bindings":[{"policy":"read","route":"other"},{"policy":"transfer","route":"action"}]});
+    save_draft(&admin, &owner, draft).await;
+    let plain = managed_key(&admin, &owner, "action").await;
+    let issue = |routes: Value| {
+        admin_json(
+            &admin,
+            "POST",
+            "/v1/keys",
+            &owner,
+            Some(
+                json!({"agent":"reviewed-agent","routes":routes,"ttl_seconds":90,"task":"private task fixture"}),
+            ),
+        )
+    };
+    let (_, first) = issue(json!(["action", "other"])).await;
+    let (_, second) = issue(json!(["action"])).await;
+    let one = first["key"].as_str().unwrap();
+    let two = second["key"].as_str().unwrap();
+    assert_eq!(
+        run(&agent, &plain, "action", json!({"action":SAFE})).await,
+        403
+    );
+    assert_eq!(
+        request(&agent, "GET", "/v1/proxy/other", Some(two), None)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        run(&agent, one, "action", json!({"action":DESTRUCTIVE})).await,
+        403
+    );
+    assert_eq!(upstream.load(Ordering::Relaxed), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let lock = crate::task::Session::begin(&app, fingerprint(one.as_bytes()), 1, true).unwrap();
+    assert_eq!(
+        run(&agent, one, "action", json!({"action":SAFE})).await,
+        409
+    );
+    drop(lock);
+    assert_eq!(
+        request(&agent, "GET", "/v1/proxy/other", Some(one), None)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        run(&agent, one, "action", json!({"action":SAFE})).await,
+        428
+    );
+    assert_eq!(
+        run(&agent, two, "action", json!({"action":SAFE})).await,
+        200
+    );
+    assert_eq!(upstream.load(Ordering::Relaxed), 2);
+    for path in [ANALYTICS, "/v1/console/inventory"] {
+        assert!(
+            !admin_json(&admin, "GET", path, &owner, None)
+                .await
+                .1
+                .to_string()
+                .contains("private task fixture")
+        );
+    }
+    server.abort();
+    model.abort();
 }

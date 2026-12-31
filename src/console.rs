@@ -44,6 +44,7 @@ struct AgentSummary<'a> {
 
 #[derive(Serialize)]
 struct KeySummary<'a> {
+    task_scoped: bool,
     id: &'a str,
     agent: &'a str,
     routes: Vec<&'a str>,
@@ -200,6 +201,7 @@ async fn inventory(State(app): State<App>, headers: HeaderMap) -> Response {
             .filter(|k| show_operations && k.expires > now)
             .map(|k| {
                 Ok(KeySummary {
+                    task_scoped: k.task.is_some(),
                     id: &k.id,
                     agent: &k.agent,
                     routes: sorted_routes(&k.routes),
