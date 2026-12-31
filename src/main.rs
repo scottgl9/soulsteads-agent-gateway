@@ -30,6 +30,9 @@ mod product_app;
 #[allow(dead_code)] // The standalone component also exposes APIs outside this embedding.
 #[path = "../vendor/soulsteads-platform/strict_json.rs"]
 mod strict_json;
+#[rustfmt::skip]
+#[path="../vendor/managed-sign-in/managed.rs"]
+mod managed;
 mod adapters;
 mod admin_socket;
 mod agent_client;
@@ -49,6 +52,7 @@ mod data_policy;
 mod decision;
 mod decision_settings;
 mod desktop_browser;
+mod manager_access;
 #[rustfmt::skip]
 #[path = "../vendor/soulsteads-platform/desktop_session.rs"]
 mod desktop_session;
@@ -1645,6 +1649,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut app = app;
     app.production = production;
+    let origin = env::var("GATEWAY_HTTPS_ORIGIN").unwrap_or_default();
+    let managed = if let Some(path) = &managed_db {
+        let file = std::path::Path::new(path);
+        let dir = file.parent().ok_or("invalid operator database directory")?;
+        managed::Managed::load(dir, &origin, None)?
+    } else {
+        None
+    };
+    if (!origin.is_empty() && managed.is_none())
+        || (managed.is_some() && (!web_ui || env::var_os("GATEWAY_OPERATOR_SSO_CONFIG").is_some()))
+    {
+        return Err("Manager sign-in requires a private operator database, managed profile and web console without header SSO".into());
+    }
     let mut app = match managed_db {
         Some(path) => app.enable_accounts(std::path::Path::new(&path))?,
         None => app,
@@ -1749,7 +1766,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         });
     }
+    let store = app.accounts.clone();
     let (admin, agent) = routers(app);
+    let admin = match managed {
+        Some(client) => {
+            manager_access::attach(admin, client, store.ok_or("operator store required")?)
+        }
+        None => admin,
+    };
     let admin = if web_ui { admin } else { without_web_ui(admin) };
     tracing::info!(admin = %local_admin, agent = %agent_listener.local_addr()?, "gateway listening");
     tokio::select! {

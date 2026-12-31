@@ -1606,3 +1606,38 @@ fn invalidate_user(store: &Store, username: &str) {
 
 #[cfg(test)]
 mod tests;
+
+impl Store {
+    // Resolve an explicitly linked operator with the normal local role and
+    // suspension checks. Never provision an operator from a remote name.
+    pub(crate) fn manager_session(&self, username: &str) -> Result<String, StatusCode> {
+        let db = self
+            .inner
+            .db
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let snapshot = account_snapshot(&db, username)?
+            .filter(|s| s.2 == 1)
+            .ok_or(StatusCode::FORBIDDEN)?;
+        let role = Role::parse(&snapshot.1).ok_or(StatusCode::FORBIDDEN)?;
+        Ok(session_with_ttl(
+            self,
+            username.to_owned(),
+            role,
+            Duration::from_secs(900),
+            None,
+        )?
+        .token)
+    }
+    pub(crate) fn manager_status(
+        &self,
+        token: &str,
+        binding: &str,
+    ) -> Result<Json<serde_json::Value>, StatusCode> {
+        let raw = decode_token(token).ok_or(StatusCode::UNAUTHORIZED)?;
+        let session = self.authenticated_session(&Sha256::digest(raw).into())?;
+        Ok(Json(
+            serde_json::json!({"mode":"manager","username":session.username,"role":session.role,"binding":binding}),
+        ))
+    }
+}

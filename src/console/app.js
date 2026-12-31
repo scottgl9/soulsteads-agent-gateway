@@ -785,6 +785,11 @@ async function showAuth() {
   try {
     const state = await api(null, '/v1/auth/status');
     authMode = state.mode;
+    if (authMode === 'manager') {
+      await connectConsole({key:state.binding, role:state.role, username:state.username,
+        localAccount:false, controller:new AbortController()});
+      return;
+    }
     registrationPending = Boolean(state.local_setup);
     if (authMode !== 'setup') registrationGrant = '';
     if (!['legacy', 'setup', 'login'].includes(authMode)) throw new Error('Unexpected setup status.');
@@ -994,6 +999,13 @@ $('password-change-form').addEventListener('submit', async event => {
 async function signOut() {
   const current = session;
   const key = current?.role ? current.key : null;
+  if (authMode === 'manager') {
+    try {
+      await api({key}, '/v1/auth/session', {method:'DELETE'}, {expectStatus:204});
+      location.replace('/console');
+    } catch { notice('Could not confirm sign-out. Try again.', true); }
+    return;
+  }
   if (isDesktopSession(key)) {
     const control = $('lock');
     if (control.disabled) return;

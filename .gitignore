@@ -5,3 +5,7 @@
 __pycache__/
 *.pyc
 /.serena/
+
+# Host-private Manager identity profile
+manager-auth.json
+manager-auth.required
