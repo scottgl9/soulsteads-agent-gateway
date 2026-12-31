@@ -340,8 +340,21 @@ function describeScreening(rule) {
   const controls = [];
   if (rule?.local_only) controls.push('local only');
   if (rule?.pii) controls.push('PII ' + rule.pii);
-  for (const q of rule?.questions ?? []) controls.push(q.name + ' ≥ ' + q.threshold_percent + '% ' + q.action);
+  for (const q of rule?.questions ?? []) {
+    const bands = [q, ...(q.bands ?? [])];
+    controls.push(q.name + ' ' + bands.map(band => '≥ ' + band.threshold_percent + '% ' + band.action).join(' / '));
+  }
   return controls.join(', ') || 'off';
+}
+
+function describeScreeningChange(before, after) {
+  const previous = new Map((before?.questions ?? []).map(q => [q.name, q.instructions]));
+  const next = new Map((after?.questions ?? []).map(q => [q.name, q.instructions]));
+  const instructionsChanged = previous.size !== next.size ||
+    [...previous].some(([name, instructions]) => !next.has(name) || next.get(name) !== instructions);
+  // Indicate prompt changes without copying their text into the consent summary.
+  return describeScreening(before) + ' → ' + describeScreening(after) +
+    (instructionsChanged ? ' · Question instructions changed' : '');
 }
 
 async function loadDecisionActivity(context) {
@@ -659,7 +672,7 @@ $('decision-preview').addEventListener('click', decisionAction(async context => 
       : `${modeLabels[item.mode_before]} → ${modeLabels[item.mode_after]}`;
     const risks = `Agent vetoes ${formatDecisionRisks(item.before?.deny_on)} → ${formatDecisionRisks(item.after?.deny_on)}`;
     const base = item.route_review ? ` · Route vetoes ${formatDecisionRisks(item.route_review.deny_on)}` : '';
-    const screening = describeScreening(item.screening_before) + ' → ' + describeScreening(item.screening_after);
+    const screening = describeScreeningChange(item.screening_before, item.screening_after);
     const explain = p => p ? [p.ids.join(', '), p.class, p.event, p.intent?.questions?.length && 'task review', p.inbound?.questions?.length && 'response review', p.shadow && 'shadow', p.block_credentials && 'block credentials', p.audience].filter(Boolean).join(' · ') : 'none';
     const extra = item.local_content ? ' · Local content ' + item.local_content.join(' · ') : '';
     const bindings = extra + ' · Policies ' + explain(item.plan_before) + ' → ' + explain(item.plan_after);
