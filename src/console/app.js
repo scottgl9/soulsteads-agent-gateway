@@ -191,12 +191,15 @@ function render(inventory) {
   $('effective-agent').replaceChildren(...data.agents.map(item => new Option(item.name, item.name)));
   if (data.agents.some(item => item.name === previousEffective)) $('effective-agent').value = previousEffective;
   renderEffective();
-  $('approval-count').textContent = `${data.approvals.length} active`;
+  clearPreview();
+  $('approval-count').textContent = `${data.approvals.length} active at refresh`;
+  $('approval-snapshot').textContent = `Queue received at ${new Date().toISOString()}. Request numbers and expiry times reflect this snapshot only; refresh for current status.`;
   $('key-count').textContent = `${data.keys.length} unexpired at refresh`;
   $('key-snapshot').textContent = `Inventory received at ${new Date().toISOString()}. Keys and remaining lifetimes below reflect that snapshot; select Refresh inventory for current state.`;
-  list('approval-list', data.approvals, 'No active approvals.', item => row(`${item.agent} · ${item.route}`,
-    `${item.method} · ${item.stale_policy ? 'Policy changed. Request again' : item.approved ? 'Approved, awaiting use' : `${item.approvals_recorded} of ${item.approvals_required} approvals`} · Expires in ${item.expires_in_seconds}s`,
-    button('Inspect', event => inspect(item.id, event.currentTarget))));
+  list('approval-list', data.approvals.map((item, index) => ({item, number: index + 1})), 'No active approvals at refresh.', ({item, number}) => row(
+    `Request ${number} · ${item.agent} · ${item.route}`,
+    `${item.method} · ${item.stale_policy ? 'Policy changed. Request again' : item.approved ? 'Approved, awaiting use' : `${item.approvals_recorded} of ${item.approvals_required} approvals`} · ${item.expires_in_seconds}s remaining at refresh`,
+    button('Inspect', event => inspect(item.id, event.currentTarget, number))));
   const keyList = $('key-list');
   const focusedKeyAction = document.activeElement;
   const focusedKeyIndex = [...keyList.querySelectorAll('button')].indexOf(focusedKeyAction);
@@ -453,6 +456,7 @@ function clearPreview(restoreFocus = false) {
   previewVersion++;
   currentPreview = null;
   $('preview').textContent = '';
+  $('detail-title').textContent = 'Request preview';
   $('approval-detail').hidden = true;
   if (restoreFocus && trigger?.isConnected) trigger.focus();
 }
@@ -475,6 +479,8 @@ function lock(showNotice = true) {
   resetDashboard();
   busy = false;
   clearPreview();
+  $('approval-count').textContent = '';
+  $('approval-snapshot').textContent = '';
   clearKey();
   for (const id of ['approval-list', 'key-list', 'route-list', 'effective-list', 'effective-agent', 'agent', 'scopes']) $(id).replaceChildren();
   $('admin-key').value = '';
@@ -588,13 +594,14 @@ async function refresh(context = session) {
   if (session === context) render(inventory);
 }
 
-async function inspect(id, trigger) {
+async function inspect(id, trigger, number) {
   const context = session;
   const version = ++previewVersion;
   try {
     const item = await api(context, `/v1/approvals/${encodeURIComponent(id)}`);
     if (session !== context || version !== previewVersion) return;
     currentPreview = {id, approvalsRequired: item.approvals_required};
+    $('detail-title').textContent = `Request ${number} preview`;
     previewTrigger = trigger;
     $('preview').textContent = `${item.agent} · ${item.route}\n${item.method} ${item.destination}\n\n${item.approved ? 'Already approved. Preview body removed.' : item.body ?? '(No request body)'}`;
     $('approve').disabled = item.approved || item.already_voted || item.stale_policy;
@@ -650,11 +657,16 @@ $('approve').addEventListener('click', () => {
         clearPreview();
         $('approvals').querySelector('h2').focus();
       });
+  } else {
+    notice('Approval cancelled. No decision was recorded.');
   }
 });
 $('deny').addEventListener('click', () => {
-  if (currentPreview && window.confirm('Deny this request and remove its preview?')) {
+  if (!currentPreview) return;
+  if (window.confirm('Deny this request and remove its preview?')) {
     mutate(`/v1/approvals/${encodeURIComponent(currentPreview.id)}`, {method: 'DELETE'}, 'Request denied.', () => { clearPreview(); $('approvals').querySelector('h2').focus(); });
+  } else {
+    notice('Denial cancelled. No decision was recorded.');
   }
 });
 $('close-preview').addEventListener('click', () => clearPreview(true));
@@ -663,13 +675,15 @@ $('dismiss').addEventListener('click', () => {
   ($('issue-button').disabled ? $('agent') : $('issue-button')).focus();
 });
 $('lock').addEventListener('click', () => session?.role ? signOut() : lock());
-$('refresh').addEventListener('click', async () => {
+async function refreshInventory(message) {
   if (!session || busy) return;
   const context = session;
   clearPreview();
-  try { await refresh(context); if (session === context) notice('Inventory refreshed.'); }
+  try { await refresh(context); if (session === context) notice(message); }
   catch (error) { if (session === context) notice(error.message, true); }
-});
+}
+$('refresh').addEventListener('click', () => refreshInventory('Inventory refreshed.'));
+$('refresh-approvals').addEventListener('click', () => refreshInventory('Approval queue refreshed.'));
 window.addEventListener('pagehide', () => lock(false));
 if (desktop) window.addEventListener('focus', async () => {
   const context = session;
