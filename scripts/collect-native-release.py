@@ -56,27 +56,9 @@ def context():
     run = os.environ["GITHUB_RUN_ID"]
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     require(run.isdecimal() and attempt.isdecimal(), "Invalid workflow run identity")
-    if event == "workflow_dispatch":
-        require(ref == "refs/heads/main" and expected == revision, "Manual qualification requires the exact expected main SHA")
-        source = {"expected_main_sha": expected}
-    elif event == "pull_request":
-        with Path(os.environ["GITHUB_EVENT_PATH"]).open() as stream:
-            pull = json.load(stream)["pull_request"]
-        parents = [pull["base"]["sha"], pull["head"]["sha"]]
-        # Pretty formats hide merge parents at the shallow checkout boundary.
-        headers = git("cat-file", "commit", "HEAD").split("\n\n", 1)[0]
-        checkout_parents = [
-            line.removeprefix("parent ") for line in headers.splitlines() if line.startswith("parent ")
-        ]
-        require(
-            pull["base"]["ref"] == "main"
-            and re.fullmatch(r"refs/pull/[0-9]+/merge", ref)
-            and checkout_parents == parents,
-            "Pull request checkout differs from the event's base and head merge preview",
-        )
-        source = {"base_sha": parents[0], "head_sha": parents[1]}
-    else:
-        raise ValueError(f"Unsupported event: {event}")
+    require(event == "workflow_dispatch", f"Unsupported event: {event}")
+    require(ref == "refs/heads/main" and expected == revision,
+            "Manual qualification requires the exact expected main SHA")
     with Path("Cargo.toml").open("rb") as stream:
         version = tomllib.load(stream)["package"]["version"]
     require(bool(re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version)), "Invalid native package version")
@@ -89,8 +71,8 @@ def context():
         "ref": ref,
         "run_id": run,
         "run_attempt": attempt,
-        "source": source,
-        "eligible_for_staging": event == "workflow_dispatch",
+        "source": {"expected_main_sha": expected},
+        "eligible_for_staging": True,
     }
 
 

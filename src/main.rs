@@ -97,7 +97,7 @@ use std::{
     error::Error,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
@@ -487,6 +487,15 @@ struct Issued {
     id: String,
     key: String,
     expires_in_seconds: u32,
+}
+
+fn unix_seconds() -> Result<i64, StatusCode> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .as_secs()
+        .try_into()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 fn random<const N: usize>() -> Result<String, StatusCode> {
