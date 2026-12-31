@@ -174,7 +174,9 @@ function renderScopes(keep = []) {
     input.type = 'checkbox';
     input.value = route;
     input.checked = keep.includes(route);
-    const mode = agent.modes?.[route] === 'approval' ? 'approval required' : 'automatic';
+    const posting = data.routes.find(item => item.name === route)?.posting;
+    const mode = agent.modes?.[route] === 'approval' ? 'approval required'
+      : posting ? 'automatic for exact messages only' : 'automatic';
     label.append(input, ` ${route} · ${mode}`);
     $('scopes').append(label);
   }
@@ -182,6 +184,22 @@ function renderScopes(keep = []) {
   const issueFocused = document.activeElement === issue;
   issue.disabled = !routes.length || atCapacity;
   if (issue.disabled && issueFocused) agentSelect.focus();
+}
+
+function checkoutAmount(currency, minor) {
+  return currency.toUpperCase() + ' ' + (minor / 100).toFixed(2);
+}
+
+function postingPolicy(posting) {
+  return [posting.plugin.kind.replaceAll('_', ' '), posting.max_chars + ' characters',
+    posting.deny_patterns + ' blocked patterns', posting.preapproved + ' exact messages',
+    posting.listed_only && 'Only listed messages allowed'].filter(Boolean).join(' · ');
+}
+
+function checkoutPolicy(wallet) {
+  return [wallet.merchant, wallet.item, checkoutAmount(wallet.currency, wallet.unit_amount) + ' each',
+    'Up to ' + wallet.max_quantity, checkoutAmount(wallet.currency, wallet.daily_limit) + ' per UTC day',
+    'Owner completes payment on Stripe'].join(' · ');
 }
 
 function render(inventory) {
@@ -223,6 +241,8 @@ function render(inventory) {
     const controls = [
       route.domain_allowed ? 'Domain permitted' : 'Domain blocked',
       route.consequential ? describeGovernance(route.consequential) : route.approval_required && 'Operator approval',
+      route.posting && postingPolicy(route.posting),
+      route.wallet && checkoutPolicy(route.wallet),
       route.model_review && 'Route-level model review',
       route.request_contract && 'Request contract',
       route.response_contract && 'Response contract',
@@ -314,7 +334,10 @@ function operationRow(route) {
   const mode = element('div');
   mode.className = 'operation-mode';
   const status = effectiveModes.find(item => item.value === route.effectiveMode);
-  mode.append(routeToken(status.icon, status.label, `status-${status.value}`));
+  const limited = route.posting && route.effectiveMode === 'auto';
+  mode.append(routeToken(status.icon, limited ? 'Automatic for exact messages' : status.label, `status-${status.value}`));
+  if (limited) mode.append(element('div', route.posting.listed_only
+    ? 'Other messages are blocked.' : 'Other messages require approval.'));
   if (route.reason) {
     const detail = element('div', route.reason);
     detail.className = 'subline';
@@ -332,7 +355,9 @@ function operationRow(route) {
       detail.className = 'subline';
       controls.append(detail);
     }
-    if (!route.reviewed && !route.consequential) controls.append(element('span', '—'));
+    if (route.wallet) controls.append(element('div', checkoutPolicy(route.wallet)));
+    if (route.posting) controls.append(element('div', postingPolicy(route.posting)));
+    if (!route.wallet && !route.posting && !route.reviewed && !route.consequential) controls.append(element('span', '—'));
   }
   item.append(operation, mode, controls);
   return item;
@@ -603,7 +628,17 @@ async function inspect(id, trigger, number) {
     currentPreview = {id, approvalsRequired: item.approvals_required};
     $('detail-title').textContent = `Request ${number} preview`;
     previewTrigger = trigger;
-    $('preview').textContent = `${item.agent} · ${item.route}\n${item.method} ${item.destination}\n\n${item.approved ? 'Already approved. Preview body removed.' : item.body ?? '(No request body)'}`;
+    const route = data?.routes?.find(r => r.name === item.route);
+    let preview = item.body;
+    if (preview && (route?.wallet || route?.posting)) {
+      const action = JSON.parse(preview);
+      const heading = route.wallet
+        ? 'Create one checkout for ' + checkoutAmount(action.checkout.currency, action.total_minor)
+          + '. An owner must complete payment separately on Stripe.'
+        : 'Publish this exact message';
+      preview = heading + '\n' + JSON.stringify(action, null, 2);
+    }
+    $('preview').textContent = `${item.agent} · ${item.route}\n${item.method} ${item.destination}\n\n${item.approved ? 'Already approved. Preview body removed.' : preview ?? '(No request body)'}`;
     $('approve').disabled = item.approved || item.already_voted || item.stale_policy;
     $('approve').textContent = item.approvals_required > 1
       ? `Record approval (${item.approvals_recorded} of ${item.approvals_required} recorded)`

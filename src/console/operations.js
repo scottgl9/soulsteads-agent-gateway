@@ -34,6 +34,35 @@ function receiptItem(ctx, entry) {
   const detail = [entry.agent, entry.id, entry.state.replaceAll('_', ' '), entry.status,
     entry.evidence && 'Evidence ' + entry.evidence].filter(Boolean).join(' · ');
   const item = row(entry.route, detail);
+  if (ctx.role === 'owner' && entry.state === 'succeeded' && entry.checkout_available) {
+    const reveal = button('Review checkout', async () => {
+      if (ctx !== session) return;
+      reveal.disabled = true;
+      try {
+        const path = [entry.agent, entry.id].map(encodeURIComponent).join('/');
+        const result = await api(ctx, '/v1/operations/' + path + '/checkout');
+        if (ctx !== session || !item.isConnected) return;
+        const url = new URL(result.url);
+        if (url.origin !== 'https://checkout.stripe.com' || url.username || url.password
+            || !url.pathname.startsWith('/c/pay/') || result.expires * 1000 <= Date.now()) {
+          throw new Error('Checkout unavailable. Refresh receipts.');
+        }
+        const order = result.order;
+        const summary = [order.merchant, order.quantity + ' × ' + order.item,
+          checkoutAmount(order.currency, order.total_minor),
+          'Expires ' + new Date(result.expires * 1000).toLocaleString()].join(' · ');
+        const link = element('a', 'Complete payment on Stripe');
+        link.href = url.href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        reveal.replaceWith(element('p', summary), link);
+      } catch (error) {
+        if (ctx === session) $('receipts-status').textContent = error.message;
+        reveal.disabled = false;
+      }
+    });
+    item.append(reveal);
+  }
   if (entry.state !== 'uncertain') return item;
   const panel = document.createElement('details');
   panel.append(element('summary', 'Reconcile'));

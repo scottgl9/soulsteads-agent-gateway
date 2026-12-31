@@ -165,7 +165,7 @@ The `agents` allowlist still defines which operations an agent can be granted. U
 
 - **`deny`:** The gateway will not issue the agent a key scoped to that operation, and it rejects attempts to use it.
 - **`approval`:** The agent must obtain one-time operator approval, even if the route does not require it by default.
-- **`auto`:** Runs without a human approval step. It still requires a valid, scoped workload key and must pass domain policy, data contracts, and any configured model review. There is no global auto switch. An explicit auto override requires a response contract and, for non-GET operations, a request contract. It cannot enable `DELETE` or override a route with `"approval": "required"`.
+- **`auto`:** Runs eligible inputs without a human approval step. Posting plugins restrict this to exact preapproved text. It still requires a valid, scoped workload key and must pass domain policy, data contracts, and any configured model review. There is no global auto switch. An explicit auto override requires a response contract and, for non-GET operations, a request contract. It cannot enable `DELETE` or override a route with `"approval": "required"`.
 
 Missing entries preserve the existing route defaults. Overrides cannot grant operations outside the `agents` allowlist. The generated client shows whether that workload key needs approval for an operation, and the console shows each eligible operation's mode when issuing a key. Restart the gateway to apply changes. Only enable auto for operations whose effects and allowed inputs you understand.
 
@@ -211,6 +211,8 @@ For a tightly scoped API, set `data_policy` on the route. The request and respon
 - A contract is an allowlist, not general-purpose PII detection. Do not place secrets in allowed values. Routes without contracts remain unchanged, and an allowed value or operation can still be sensitive in context. Keep separate workload network isolation, route permissions, and operator approval for consequential actions.
 
 ## Typed operations and limits
+
+[Posting plugins](posting.md) and [Stripe Checkout](wallet.md) supply their own deterministic request and response contracts. A posting route in automatic mode sends only exact preapproved messages. The generated client reports `approval_conditional` when other messages can enter review. A wallet route requires operator approval and a stable operation ID. Its generated client reports `operation_id_required`. Only an owner can retrieve the resulting checkout link.
 
 The `github_issue_state` adapter accepts a typed `PATCH` to one configured GitHub issue, validates its `state` parameter and returns the selected issue number and state. Restrict the allowed values in both directions. This configuration permits closing issue 42 and requires approval by default.
 

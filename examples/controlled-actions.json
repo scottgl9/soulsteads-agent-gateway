@@ -1,0 +1,101 @@
+{
+  "credentials": {
+    "jira": {
+      "host": "devteam.atlassian.net",
+      "auth": {
+        "kind": "basic",
+        "username_env": "GATEWAY_UPSTREAM_JIRA_EMAIL",
+        "password_env": "GATEWAY_UPSTREAM_JIRA_TOKEN"
+      }
+    }
+  },
+  "routes": {
+    "facebook": {
+      "method": "POST",
+      "url": "https://graph.facebook.com/v25.0/123/feed",
+      "bearer_env": "GATEWAY_UPSTREAM_FACEBOOK",
+      "posting": {"plugin": {"kind": "facebook_page"}, "max_chars": 500}
+    },
+    "instagram": {
+      "method": "POST",
+      "url": "https://graph.instagram.com/v25.0/456/media",
+      "bearer_env": "GATEWAY_UPSTREAM_INSTAGRAM",
+      "posting": {
+        "plugin": {"kind": "instagram_photo", "image_url": "https://assets.example.com/announcement.jpg"},
+        "max_chars": 500
+      }
+    },
+    "linkedin": {
+      "method": "POST",
+      "url": "https://api.linkedin.com/rest/posts",
+      "bearer_env": "GATEWAY_UPSTREAM_LINKEDIN",
+      "posting": {
+        "plugin": {"kind": "linkedin_post", "author": "urn:li:person:example", "version": "202606"},
+        "max_chars": 500
+      }
+    },
+    "x": {
+      "method": "POST",
+      "url": "https://api.x.com/2/tweets",
+      "bearer_env": "GATEWAY_UPSTREAM_X",
+      "posting": {"plugin": {"kind": "x_post"}, "max_chars": 200, "deny_patterns": ["confidential", "internal only"]}
+    },
+    "mastodon": {
+      "method": "POST",
+      "url": "https://mastodon.social/api/v1/statuses",
+      "bearer_env": "GATEWAY_UPSTREAM_MASTODON",
+      "posting": {"plugin": {"kind": "mastodon_status", "visibility": "unlisted"}, "max_chars": 300}
+    },
+    "jira": {
+      "method": "POST",
+      "url": "https://devteam.atlassian.net/rest/api/3/issue/OPS-42/comment",
+      "credential": "jira",
+      "posting": {"plugin": {"kind": "jira_comment"}, "max_chars": 1000}
+    },
+    "github": {
+      "method": "POST",
+      "url": "https://api.github.com/repos/example/project/issues/42/comments",
+      "bearer_env": "GATEWAY_UPSTREAM_GITHUB",
+      "posting": {
+        "plugin": {"kind": "github_comment"},
+        "max_chars": 1000,
+        "auto_texts": ["Build complete."],
+        "deny_patterns": ["@everyone", "confidential"]
+      }
+    },
+    "slack": {
+      "method": "POST",
+      "url": "https://slack.com/api/chat.postMessage",
+      "bearer_env": "GATEWAY_UPSTREAM_SLACK",
+      "posting": {
+        "plugin": {"kind": "slack_message", "channel": "C0123456789"},
+        "max_chars": 80,
+        "auto_texts": ["Build complete.", "Build failed."],
+        "listed_only": true
+      }
+    },
+    "supplies": {
+      "method": "POST",
+      "url": "https://api.stripe.com/v1/checkout/sessions",
+      "bearer_env": "GATEWAY_UPSTREAM_STRIPE",
+      "wallet": {
+        "merchant": "acct_Example123",
+        "item": "Notebook",
+        "currency": "usd",
+        "unit_amount": 1250,
+        "max_quantity": 2,
+        "daily_limit": 2500,
+        "success_url": "https://shop.example.com/thanks",
+        "cancel_url": "https://shop.example.com/cancel"
+      }
+    }
+  },
+  "agents": {
+    "publisher": ["facebook", "instagram", "linkedin", "x", "mastodon"],
+    "builder": ["github", "jira", "slack"],
+    "purchaser": ["supplies"]
+  },
+  "agent_modes": {
+    "builder": {"github": "auto", "slack": "auto"}
+  }
+}

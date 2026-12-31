@@ -123,6 +123,11 @@ function dashboardDetails(agent,route,mode) {
       field('Connection access','Requires a separate connected-account grant.');
     }
   }
+  if (route.posting) {
+    field('Posting policy',postingPolicy(route.posting));
+    if (mode==='auto') field('Other messages',route.posting.listed_only ? 'Blocked' : 'Require operator approval');
+  }
+  if (route.wallet) field('Stripe Checkout',checkoutPolicy(route.wallet));
   if (mode==='approval') field('Required approval',route.consequential?'Two distinct operators':'One operator');
   if (mode==='auto' && agent.reviewed_routes.includes(route.name)) field('Model review','Required before dispatch');
   if (route.consequential) field('Daily limits',route.consequential.operation_daily_limit+' for this operation · '+route.consequential.account_daily_limit+' for '+route.consequential.account);

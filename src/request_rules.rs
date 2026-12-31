@@ -256,10 +256,14 @@ impl Active {
     }
 
     pub(crate) fn permits(&self, agent: &str, route: &Route) -> bool {
-        route
-            .url
-            .host_str()
-            .is_some_and(|host| self.permits_target(agent, &route.method, host, route.url.path()))
+        route.url.host_str().is_some_and(|host| {
+            self.permits_target(agent, &route.method, host, route.url.path())
+                && route
+                    .posting
+                    .as_ref()
+                    .and_then(|post| post.publish.as_ref())
+                    .is_none_or(|url| self.permits_target(agent, &route.method, host, url.path()))
+        })
     }
 }
 

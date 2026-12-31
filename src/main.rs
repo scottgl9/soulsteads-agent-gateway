@@ -64,6 +64,7 @@ mod operations;
 mod operators;
 mod plugins;
 mod policy;
+mod posting;
 mod provider_http;
 #[cfg(test)]
 mod provider_tests;
@@ -73,6 +74,7 @@ mod settings_storage;
 mod storage_cli;
 #[cfg(test)]
 mod tests;
+mod wallet;
 mod web_broker;
 mod workload_enrollment;
 
@@ -128,6 +130,7 @@ struct App {
     connection_selection: Arc<Mutex<connections::PendingSelection>>,
     oauth: Arc<oauth::Providers>,
     accounts: Option<Arc<operators::Store>>,
+    checkouts: Arc<Mutex<wallet::Links>>,
     local_setup: Option<Arc<local_setup::LocalSetup>>,
     desktop_listener: desktop_browser::Listener,
     settings_storage: Option<Arc<settings_storage::Storage>>,
@@ -254,6 +257,7 @@ impl App {
             browser_access_gate: Default::default(),
             workload_tls: Default::default(),
             accounts: None,
+            checkouts: Default::default(),
             local_setup: None,
             desktop_listener: desktop_browser::Listener(None),
             settings_storage: None,
@@ -702,7 +706,7 @@ async fn forward(
     if mode == policy::Mode::Deny || (browser_route.is_some() && mode != policy::Mode::Auto) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let approval_required = mode == policy::Mode::Approval;
+    let mut approval_required = mode == policy::Mode::Approval;
     let review_policies = app.review_policies(&decision, &caller, route_name, mode);
     let review_required = review_policies.iter().any(Option::is_some);
     if req.uri().query().is_some()
@@ -740,10 +744,11 @@ async fn forward(
     let json_type = is_json(req.headers());
     let operation_id = operations::id(req.headers())?;
     let approval_id = approval::header(req.headers())?;
-    if !approval_required && approval_id.is_some() {
-        return Err(StatusCode::BAD_REQUEST);
+    let typed = route.wallet.is_some() || route.posting.is_some();
+    if route.wallet.is_some() && app.accounts.is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let limit = if approval_required {
+    let limit = if approval_required || typed {
         approval::MAX_APPROVAL_BODY
     } else if review_required {
         MAX_REVIEW_BODY
@@ -788,6 +793,39 @@ async fn forward(
     {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let post = route
+        .posting
+        .as_ref()
+        .map(|p| p.prepare(&payload))
+        .transpose()?;
+    let quote = route
+        .wallet
+        .as_ref()
+        .map(|wallet| wallet.prepare(&payload, operation_id.as_deref()))
+        .transpose()?;
+    approval_required |= quote.is_some() || post.as_ref().is_some_and(|p| !p.automatic);
+    if !approval_required && approval_id.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Review and bind the server-selected destination details as well as the original bytes.
+    let preview = post
+        .as_ref()
+        .map(serde_json::to_vec)
+        .or_else(|| quote.as_ref().map(serde_json::to_vec))
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let input_hash = if let Some(preview) = &preview {
+        if preview.len() > approval::MAX_APPROVAL_BODY {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Sha256::new()
+            .chain_update(input_hash)
+            .chain_update(preview)
+            .finalize()
+            .into()
+    } else {
+        input_hash
+    };
     let connected = if let Some(operation) = route.connection_operation {
         let input = connections::Request::parse(operation, &payload)?;
         input.authorize(app, &caller)?;
@@ -805,7 +843,7 @@ async fn forward(
         if id.is_none() && app.production && !approval_required {
             return Err(StatusCode::PRECONDITION_REQUIRED);
         }
-        let mutation = operations::Mutation::new(
+        let mut mutation = operations::Mutation::new(
             match id {
                 Some(id) => id,
                 None => random::<16>()?,
@@ -815,6 +853,7 @@ async fn forward(
             route.url.as_str(),
             &input_hash,
         );
+        mutation.wallet_amount = quote.as_ref().map(|q| q.total_minor);
         if let Some(response) = mutation.existing(store, &caller)? {
             return Ok(response);
         }
@@ -828,7 +867,7 @@ async fn forward(
         route: route_name,
         method: route.method.as_str(),
         destination: route.url.as_str(),
-        body: &payload,
+        body: preview.as_deref().unwrap_or(&payload),
         input_hash,
         revision,
     };
@@ -854,7 +893,7 @@ async fn forward(
                 return Err(StatusCode::FORBIDDEN);
             }
             if let Some(id) = &approval_id
-                && action.revision.is_some()
+                && (action.revision.is_some() || typed)
             {
                 approvals.check(id, fp, &action)?;
                 approvals.check_approvers(id, store, &db)?;
@@ -940,7 +979,7 @@ async fn forward(
         .client
         .request(route.method.clone(), route.url.clone())
         .header(header::ACCEPT, "application/json");
-    if !payload.is_empty() {
+    if !payload.is_empty() && !typed {
         outbound = outbound
             .header(header::CONTENT_TYPE, "application/json")
             .body(payload.clone());
@@ -1090,11 +1129,64 @@ async fn forward(
     if let Some(permit) = &browser_route {
         permit.require(app, identity.as_ref())?;
     }
-    let response = outbound.send().await.map_err(upstream_error);
-    drop(admission);
-    let mut result = match response {
-        Ok(response) => read_upstream(response, route, &agent, route_name, journal.as_ref()).await,
-        Err(code) => Err(code),
+    let mut result = if typed {
+        let sent = if let Some(post) = post {
+            post.execute(outbound, &app.client, || {
+                if let Some(identity) = &identity {
+                    identity.require(&agent)?;
+                }
+                app.authorize_route(fp, route_name)?;
+                if app.mode(&agent, route_name) != mode {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                if let Some(store) = &app.accounts
+                    && operations::held(store)?
+                {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
+                Ok(())
+            })
+            .await
+            .map(|()| br#"{"posted":true}"#.to_vec())
+        } else {
+            let (op, _) = operation.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let quote = quote.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            quote
+                .execute(outbound, &op.upstream_key(&agent))
+                .await
+                .and_then(|link| {
+                    app.checkouts
+                        .lock()
+                        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                        .save(&agent, &op.id, link)?;
+                    Ok(br#"{"checkout_created":true}"#.to_vec())
+                })
+        };
+        drop(admission);
+        match sent {
+            Ok(body) => {
+                project_response(
+                    StatusCode::OK,
+                    "application/json",
+                    body,
+                    route,
+                    &agent,
+                    route_name,
+                    journal.as_ref(),
+                )
+                .await
+            }
+            Err(code) => Err(code),
+        }
+    } else {
+        let response = outbound.send().await.map_err(upstream_error);
+        drop(admission);
+        match response {
+            Ok(response) => {
+                read_upstream(response, route, &agent, route_name, journal.as_ref()).await
+            }
+            Err(code) => Err(code),
+        }
     };
     if let Some((op, store)) = operation {
         let status = result
@@ -1176,8 +1268,18 @@ fn admit_dispatch(
             approvals.check_approvers(id, store, &tx)?;
             controls.charge(&tx, action.route)?;
         }
+        let route = &app.routes[action.route];
+        if route.consequential.is_none()
+            && (route.wallet.is_some() || route.posting.is_some())
+            && let Some(id) = approval_id
+        {
+            approvals.check_approvers(id, store, &tx)?;
+        }
         if let Some((mutation, request_id)) = operation {
             mutation.reserve_db(&tx, &grant.agent, action.route, request_id)?;
+            if let Some(wallet) = &route.wallet {
+                wallet.reserve(&tx, mutation.wallet_amount.ok_or(StatusCode::FORBIDDEN)?)?;
+            }
         }
         if let Some(journal) = journal {
             journal.admit(&tx, rules.revision())?;
@@ -1503,6 +1605,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Err(env::VarError::NotPresent) | Ok("0") => false,
         _ => return Err("GATEWAY_PRODUCTION must be 0 or 1".into()),
     };
+    if managed_db.is_none() && app.routes.values().any(|r| r.wallet.is_some()) {
+        return Err("wallet routes require GATEWAY_OPERATOR_DB".into());
+    }
     if app.connections.is_some() && managed_db.is_none() {
         return Err("connections require GATEWAY_OPERATOR_DB".into());
     }

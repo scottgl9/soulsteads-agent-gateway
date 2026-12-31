@@ -254,6 +254,17 @@ fn get(name: &str, get_secret: &impl Fn(&str) -> Option<String>) -> Result<Strin
 }
 
 impl Spec {
+    pub(crate) fn permits_action(&self, jira: bool) -> bool {
+        match &self.auth {
+            Auth::Bearer { .. } => true,
+            Auth::Basic { .. } => jira,
+            Auth::Managed { inject, .. } | Auth::Bitwarden { inject, .. } => {
+                matches!(inject, Injection::Bearer) || (jira && matches!(inject, Injection::Basic))
+            }
+            _ => false,
+        }
+    }
+
     fn target(&self) -> Result<Url, &'static str> {
         let err = "credential host must be one exact public HTTPS DNS hostname";
         if self.host.len() > 253

@@ -11,6 +11,8 @@ Use the Gateway to authorize named external operations, not to expose credential
 - [Manage users and request rules](operator-console.md)
 - [Install a Gateway service](service.md)
 - [Connected accounts](connected-accounts.md)
+- [Control where agents can publish](posting.md)
+- [Approve a purchase with Stripe Checkout](wallet.md)
 - [Provider credential custody](provider-custody.md)
 - [Back up and restore a trust group](recovery.md)
 

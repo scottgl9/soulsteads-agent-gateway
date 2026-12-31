@@ -46,6 +46,10 @@ struct RouteConfig {
     #[serde(default, deserialize_with = "crate::data_policy::present")]
     adapter: Option<crate::adapters::Adapter>,
     #[serde(default, deserialize_with = "crate::data_policy::present")]
+    posting: Option<crate::posting::Config>,
+    #[serde(default, deserialize_with = "crate::data_policy::present")]
+    wallet: Option<crate::wallet::Wallet>,
+    #[serde(default, deserialize_with = "crate::data_policy::present")]
     connection_operation: Option<crate::connections::Operation>,
     #[serde(default, deserialize_with = "crate::data_policy::present")]
     openbao_credential: Option<crate::openbao::Reference>,
@@ -69,6 +73,8 @@ pub(crate) struct Route {
     pub(crate) provider_idempotency_key: bool,
     pub(crate) plugins: crate::plugins::Hooks,
     pub(crate) adapter: Option<crate::adapters::Adapter>,
+    pub(crate) posting: Option<crate::posting::Posting>,
+    pub(crate) wallet: Option<crate::wallet::Wallet>,
     pub(crate) connection_operation: Option<crate::connections::Operation>,
     pub(crate) openbao_credential: Option<crate::openbao::Reference>,
     mandatory_approval: bool,
@@ -99,6 +105,7 @@ impl Route {
         !self.mandatory_approval
             && self.method != Method::DELETE
             && (self.connection_operation.is_some()
+                || self.posting.as_ref().is_some_and(|p| p.permits_auto())
                 || (self.data_policy.response.is_some()
                     && (self.method == Method::GET || self.data_policy.request.is_some())))
     }
@@ -252,6 +259,7 @@ impl Config {
         }
         let plugins = crate::plugins::registry(self.plugins)?;
         let mut routes = HashMap::new();
+        let mut wallet_limits = HashMap::new();
         let mut account_limits = HashMap::new();
         for (name, route) in self.routes {
             if !valid_name(&name) {
@@ -266,6 +274,59 @@ impl Config {
                 _ => return Err("unsupported route method"),
             };
             let url = validate_target(&route.url)?;
+            let wallet_required = route.wallet.is_some();
+            let typed = route.posting.is_some() || wallet_required;
+            if typed {
+                let jira = route
+                    .posting
+                    .as_ref()
+                    .is_some_and(|config| config.is_jira());
+                let credential = route.bearer_env.is_some()
+                    || (route.posting.is_some() && route.oauth_provider.is_some())
+                    || route
+                        .credential
+                        .as_ref()
+                        .and_then(|name| self.credentials.get(name))
+                        .is_some_and(|spec| spec.permits_action(jira));
+                if !credential
+                    || method != Method::POST
+                    || route.url != url.as_str()
+                    || (wallet_required && route.posting.is_some())
+                    || route.adapter.is_some()
+                    || route.connection_operation.is_some()
+                    || route.data_policy.is_some()
+                    || route.web_broker.is_some()
+                    || route.openbao_credential.is_some()
+                    || route.provider_idempotency_key
+                {
+                    return Err(
+                        "posting and wallet routes require an exclusive fixed POST with a supported credential",
+                    );
+                }
+            }
+            if let Some(wallet) = &route.wallet {
+                wallet.validate(&url)?;
+                let account = (wallet.merchant.clone(), wallet.currency.clone());
+                if wallet_limits
+                    .insert(account, wallet.daily_limit)
+                    .is_some_and(|limit| limit != wallet.daily_limit)
+                {
+                    return Err(
+                        "wallet routes for the same merchant and currency must share a daily limit",
+                    );
+                }
+            }
+            let posting = route
+                .posting
+                .map(|config| config.compile(&url))
+                .transpose()?;
+            if matches!(&route.approval, Some(ApprovalMode::Off))
+                && (wallet_required || posting.as_ref().is_some_and(|p| !p.permits_auto()))
+            {
+                return Err(
+                    "wallet and posting routes without preapproved messages require approval",
+                );
+            }
             let data_policy = match route.data_policy {
                 Some(p) => {
                     if (p.request.is_none() && p.response.is_none())
@@ -319,7 +380,7 @@ impl Config {
                 && (route.credential.is_some()
                     || route.bearer_env.is_some()
                     || route.openbao_credential.is_some()
-                    || data_policy.response.is_none()
+                    || (data_policy.response.is_none() && !typed)
                     || (route.oauth_provider.is_some() && route.web_broker.is_some()))
             {
                 return Err(
@@ -360,7 +421,7 @@ impl Config {
             }
             let consequential = route.consequential.is_some();
             let (credential, managed_credential) = if let Some(name) = route.credential {
-                if route.bearer_env.is_some() || data_policy.response.is_none() {
+                if route.bearer_env.is_some() || (data_policy.response.is_none() && !typed) {
                     return Err(
                         "named credentials require a response contract and cannot be combined with bearer_env",
                     );
@@ -416,16 +477,20 @@ impl Config {
                     plugins: route.plugins.bind(
                         &plugins,
                         &data_policy,
-                        route.connection_operation.is_some(),
+                        route.connection_operation.is_some() || typed,
                     )?,
+                    posting,
+                    wallet: route.wallet,
                     adapter: route.adapter,
                     connection_operation: route.connection_operation,
                     data_policy,
                     consequential: route.consequential,
                     mandatory_approval: consequential
+                        || wallet_required
                         || web_approval
                         || matches!(&route.approval, Some(ApprovalMode::Required)),
                     approval_required: consequential
+                        || wallet_required
                         || web_approval
                         || route.approval.map_or(method != Method::GET, |mode| {
                             matches!(mode, ApprovalMode::Required)

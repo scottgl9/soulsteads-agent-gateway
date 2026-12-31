@@ -100,6 +100,8 @@ fn valid_id(id: &str) -> bool {
 
 #[derive(Serialize)]
 struct Receipt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout_available: Option<bool>,
     agent: String,
     id: String,
     route: String,
@@ -114,6 +116,7 @@ struct Receipt {
 const FIELDS: &str = "agent,id,route,state,status,request_id,resolved_by,evidence,created,updated";
 fn receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
     Ok(Receipt {
+        checkout_available: None,
         agent: row.get(0)?,
         id: row.get(1)?,
         route: row.get(2)?,
@@ -135,6 +138,7 @@ pub(crate) struct ReplayReceipt {
 }
 
 pub(crate) struct Mutation {
+    pub(crate) wallet_amount: Option<u64>,
     pub(crate) id: String,
     binding: [u8; 32],
 }
@@ -159,6 +163,7 @@ impl Mutation {
         Self {
             id,
             binding: hash.finalize().into(),
+            wallet_amount: None,
         }
     }
 
@@ -249,6 +254,7 @@ struct Filter {
 async fn list(State(app): State<App>, headers: HeaderMap, Query(query): Query<Filter>) -> Response {
     let result = (|| {
         app.authorize_admin(&headers)?;
+        let owner = app.authorize_provider_owner(&headers).is_ok();
         let db = app
             .accounts
             .as_ref()
@@ -266,6 +272,15 @@ async fn list(State(app): State<App>, headers: HeaderMap, Query(query): Query<Fi
             .map_err(|_| UNAVAILABLE)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|_| UNAVAILABLE)?;
+        if owner {
+            let links = app.checkouts.lock().map_err(|_| UNAVAILABLE)?;
+            let now = crate::unix_seconds()?;
+            for (r, _) in &mut rows {
+                if r.state == "succeeded" && links.available(&r.agent, &r.id, now) {
+                    r.checkout_available = Some(true);
+                }
+            }
+        }
         let next_before = if rows.len() > 100 {
             rows.pop();
             rows.last().map(|r| r.1)
@@ -519,6 +534,10 @@ async fn release_hold(
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/v1/operations", get(list))
+        .route(
+            "/v1/operations/{agent}/{id}/checkout",
+            get(crate::wallet::checkout),
+        )
         .route("/v1/operations/{agent}/{id}/resolution", post(reconcile))
         .route("/v1/operations/recovery", get(recovery_status))
         .route("/v1/operations/recovery/import", post(import_receipt))

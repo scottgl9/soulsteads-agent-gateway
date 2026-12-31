@@ -11,10 +11,29 @@ pub(crate) fn sensitive(value: &str) -> Result<HeaderValue, StatusCode> {
 }
 
 pub(crate) async fn json<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, StatusCode> {
+    if response.status() != StatusCode::OK {
+        return Err(UNAVAILABLE);
+    }
+    bounded_json(response).await
+}
+
+pub(crate) async fn success_json(
+    response: reqwest::Response,
+) -> Result<serde_json::Value, StatusCode> {
+    if !response.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    bounded_json(response)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+async fn bounded_json<T: DeserializeOwned>(
     mut response: reqwest::Response,
 ) -> Result<T, StatusCode> {
-    if response.status() != StatusCode::OK
-        || !crate::is_json(response.headers())
+    if !crate::is_json(response.headers())
         || response
             .content_length()
             .is_some_and(|size| size > MAX_PROVIDER_BODY as u64)

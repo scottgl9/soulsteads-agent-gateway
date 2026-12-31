@@ -18,6 +18,22 @@ pub(crate) struct Consequential {
     account_daily_limit: u32,
 }
 
+pub(crate) fn usage_day(tx: &rusqlite::Transaction<'_>) -> Result<u64, StatusCode> {
+    let day = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(internal)?
+        .as_secs()
+        / 86_400;
+    // A backwards clock adjustment must not open an extra budget window.
+    let previous: Option<u64> = tx
+        .query_row("SELECT MAX(day) FROM operation_usage", [], |row| row.get(0))
+        .map_err(internal)?;
+    let day = day.max(previous.unwrap_or(0));
+    tx.execute("DELETE FROM operation_usage WHERE day < ?1", [day])
+        .map_err(internal)?;
+    Ok(day)
+}
+
 impl Consequential {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if !crate::valid_name(&self.account)
@@ -40,16 +56,7 @@ impl Consequential {
         tx: &rusqlite::Transaction<'_>,
         route: &str,
     ) -> Result<(), StatusCode> {
-        let day = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(internal)?
-            .as_secs()
-            / 86_400;
-        // A backwards clock adjustment must not open an extra budget window.
-        let previous: Option<u64> = tx
-            .query_row("SELECT MAX(day) FROM operation_usage", [], |row| row.get(0))
-            .map_err(internal)?;
-        let day = day.max(previous.unwrap_or(0));
+        let day = usage_day(tx)?;
         let (account_used, operation_used): (u32, u32) = tx
             .query_row(
                 "SELECT COALESCE(SUM(used),0),
@@ -69,8 +76,6 @@ impl Consequential {
             params![day, self.account, route],
         )
         .map_err(internal)?;
-        tx.execute("DELETE FROM operation_usage WHERE day < ?1", [day])
-            .map_err(internal)?;
         Ok(())
     }
 }
