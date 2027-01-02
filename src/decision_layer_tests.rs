@@ -561,6 +561,62 @@ async fn local_decisions() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle
 }
 
 #[tokio::test]
+async fn queued_shadow_questions_require_a_current_grant_and_revision() {
+    let (endpoint, calls, model) = local_decisions().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = standalone();
+    cfg["decision_model"] = json!({"model":"private","endpoint":endpoint});
+    let (app, _, upstream) = gateway_app(cfg, |_| None).await;
+    let app = app.enable_accounts(&dir.path().join("db")).unwrap();
+    let (admin, _) = routers(app.clone());
+    let owner = managed_owner(&admin).await;
+    let mut draft = admin_json(&admin, "GET", BASE, &owner, None).await.1["settings"].clone();
+    draft["library"] = json!({"policies":[{"id":"candidate","direction":"shadow",
+        "screening":{"questions":[{"name":"injection","instructions":"Unsafe instructions?",
+        "threshold_percent":50,"action":"block"}]}}],"bindings":[{"route":"action","policy":"candidate"}]});
+    save_draft(&admin, &owner, draft).await;
+    let original = app.decision_settings.snapshot().unwrap();
+    let key = managed_key(&admin, &owner, "action").await;
+    let queue = |key: &str| {
+        let app = app.clone();
+        let fp = fingerprint(key.as_bytes());
+        let (guard, done) = tokio::sync::oneshot::channel::<()>();
+        let gateway = app.clone();
+        app.decision_settings.compare(
+            &original,
+            ("reviewed-agent", "action"),
+            &axum::body::Bytes::from_static(b"synthetic"),
+            true,
+            false,
+            move || {
+                let _keep_until_done = &guard;
+                gateway.authorize_route(fp, "action").is_ok()
+            },
+        );
+        done
+    };
+    // On this current-thread runtime the job cannot start until we yield.
+    let done = queue(&key);
+    app.keys
+        .lock()
+        .unwrap()
+        .remove(&fingerprint(key.as_bytes()))
+        .unwrap();
+    assert!(done.await.is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let valid = managed_key(&admin, &owner, "action").await;
+    assert!(queue(&valid).await.is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let mut changed = admin_json(&admin, "GET", BASE, &owner, None).await.1["settings"].clone();
+    changed["library"]["policies"][0]["screening"]["questions"][0]["threshold_percent"] = json!(75);
+    save_draft(&admin, &owner, changed).await;
+    assert!(queue(&valid).await.is_err());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    model.abort();
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn projected_reads_withhold_results_and_shadow_checks_never_change_dispatch() {
     let (endpoint, calls, model) = local_decisions().await;
     let dir = tempfile::tempdir().unwrap();
@@ -641,60 +697,4 @@ async fn projected_reads_withhold_results_and_shadow_checks_never_change_dispatc
     assert_eq!(read().await.status(), 503);
     assert_eq!(upstream.load(Ordering::Relaxed), 4);
     task.abort();
-}
-
-#[tokio::test]
-async fn queued_shadow_questions_require_a_current_grant_and_revision() {
-    let (endpoint, calls, model) = local_decisions().await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = standalone();
-    cfg["decision_model"] = json!({"model":"private","endpoint":endpoint});
-    let (app, _, upstream) = gateway_app(cfg, |_| None).await;
-    let app = app.enable_accounts(&dir.path().join("db")).unwrap();
-    let (admin, _) = routers(app.clone());
-    let owner = managed_owner(&admin).await;
-    let mut draft = admin_json(&admin, "GET", BASE, &owner, None).await.1["settings"].clone();
-    draft["library"] = json!({"policies":[{"id":"candidate","direction":"shadow",
-        "screening":{"questions":[{"name":"injection","instructions":"Unsafe instructions?",
-        "threshold_percent":50,"action":"block"}]}}],"bindings":[{"route":"action","policy":"candidate"}]});
-    save_draft(&admin, &owner, draft).await;
-    let original = app.decision_settings.snapshot().unwrap();
-    let key = managed_key(&admin, &owner, "action").await;
-    let queue = |key: &str| {
-        let app = app.clone();
-        let fp = fingerprint(key.as_bytes());
-        let (guard, done) = tokio::sync::oneshot::channel::<()>();
-        let gateway = app.clone();
-        app.decision_settings.compare(
-            &original,
-            ("reviewed-agent", "action"),
-            &axum::body::Bytes::from_static(b"synthetic"),
-            true,
-            false,
-            move || {
-                let _keep_until_done = &guard;
-                gateway.authorize_route(fp, "action").is_ok()
-            },
-        );
-        done
-    };
-    // On this current-thread runtime the job cannot start until we yield.
-    let done = queue(&key);
-    app.keys
-        .lock()
-        .unwrap()
-        .remove(&fingerprint(key.as_bytes()))
-        .unwrap();
-    assert!(done.await.is_err());
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    let valid = managed_key(&admin, &owner, "action").await;
-    assert!(queue(&valid).await.is_err());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    let mut changed = admin_json(&admin, "GET", BASE, &owner, None).await.1["settings"].clone();
-    changed["library"]["policies"][0]["screening"]["questions"][0]["threshold_percent"] = json!(75);
-    save_draft(&admin, &owner, changed).await;
-    assert!(queue(&valid).await.is_err());
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    model.abort();
-    upstream.abort();
 }
