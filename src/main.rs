@@ -1248,9 +1248,6 @@ async fn forward(
         journal.as_ref(),
     )?;
     let deliver = |response: Response| async {
-        let Some(inbound) = plan.map(|p| &p.inbound).filter(|s| !s.questions.is_empty()) else {
-            return Ok(response);
-        };
         let recheck = || -> Result<(), StatusCode> {
             if let Some(permit) = &browser_route {
                 permit.require(app, identity.as_ref())?;
@@ -1265,6 +1262,14 @@ async fn forward(
                 return Err(StatusCode::CONFLICT);
             }
             Ok(())
+        };
+        let Some(inbound) = plan.map(|p| &p.inbound).filter(|s| !s.questions.is_empty()) else {
+            // A task can mark a read sensitive without configuring any inbound
+            // questions. Check after projection, before release or task history.
+            if event == Some(task::Event::SensitiveRead) {
+                recheck()?;
+            }
+            return Ok(response);
         };
         let (parts, body) = response.into_parts();
         let bytes = axum::body::to_bytes(body, MAX_REVIEW_BODY)
