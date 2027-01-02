@@ -294,9 +294,9 @@
             <ul class="items" id="autofill-routes" aria-label="Credential autofill operations"></ul>
           </section>
           <section class="card" id="receipts" hidden>
-            <div class="page-heading"><div><h2>Operation receipts</h2><p>Check the provider’s record before resolving an uncertain change.</p></div></div>
+            <div class="page-heading"><div><h2>Operation receipts</h2><p>Check the provider’s record before resolving an uncertain change. Owners can review payment links under Successful operations. A created checkout does not confirm payment.</p></div></div>
             <label for="receipts-filter">Show operations</label>
-            <div class="actions"><select id="receipts-filter"><option value="uncertain">Needs reconciliation</option><option value="">All outcomes</option></select>
+            <div class="actions"><select id="receipts-filter"><option value="uncertain">Needs reconciliation</option><option value="succeeded">Successful operations</option><option value="">All outcomes</option></select>
               <button type="button" class="secondary" id="receipts-refresh" data-icon="refresh">Refresh receipts</button></div>
             <p role="status" id="receipts-status"></p>
             <ul class="items" id="receipts-list"></ul>

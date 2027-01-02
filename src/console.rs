@@ -16,6 +16,10 @@ struct RouteSummary<'a> {
     destination: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     connection_operation: Option<crate::connections::Operation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    posting: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet: Option<&'a crate::wallet::Wallet>,
     domain_allowed: bool,
     approval_required: bool,
     consequential: Option<&'a crate::governance::Consequential>,
@@ -88,14 +92,20 @@ async fn inventory(State(app): State<App>, headers: HeaderMap) -> Response {
                 method: route.method.as_str(),
                 destination: &route.url[..url::Position::AfterPath],
                 connection_operation: route.connection_operation,
+                posting: route.posting.as_ref().map(|p| p.summary()),
+                wallet: route.wallet.as_ref(),
                 domain_allowed: route.domain_allowed,
                 approval_required: route.approval_required,
                 consequential: route.consequential.as_ref(),
                 model_review: route.review.is_some(),
                 request_plugins: route.plugins.request.iter().map(|p| p.name()).collect(),
                 response_plugins: route.plugins.response.iter().map(|p| p.name()).collect(),
-                request_contract: route.data_policy.request.is_some(),
+                request_contract: route.data_policy.request.is_some()
+                    || route.posting.is_some()
+                    || route.wallet.is_some(),
                 response_contract: route.data_policy.response.is_some()
+                    || route.posting.is_some()
+                    || route.wallet.is_some()
                     || route.connection_operation.is_some(),
                 has_credentials: route.authorization.is_some()
                     || route.credential.is_some()

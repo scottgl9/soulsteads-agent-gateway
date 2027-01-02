@@ -63,7 +63,10 @@ def main():
     rule = OPERATIONS[args.operation]
     if args.json_stdin and rule["method"] == "GET":
         return fail("GET operations do not accept a body.")
-    if args.approval and (not rule["approval_required"] or not APPROVAL.fullmatch(args.approval)):
+    if rule.get("operation_id_required") and not args.operation_id:
+        return fail("Supply a stable --operation-id for this mutation.")
+    approval_allowed = rule["approval_required"] or rule.get("approval_conditional")
+    if args.approval and (not approval_allowed or not APPROVAL.fullmatch(args.approval)):
         return fail("Invalid approval for this operation.")
     key = os.getenv("GATEWAY_WORKLOAD_KEY", "")
     if not KEY.fullmatch(key):
@@ -105,7 +108,7 @@ def main():
             return 0
     except HTTPError as error:
         with error:
-            if error.code == 428 and rule["approval_required"]:
+            if error.code == 428 and approval_allowed:
                 try:
                     receipt = json.loads(error.read(512))
                     approval = receipt.get("approval_id") if isinstance(receipt, dict) else None

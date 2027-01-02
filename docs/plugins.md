@@ -2,6 +2,8 @@
 
 **[Agent Gateway](../README.md)**  /  [All guides](guide.md)
 
+For built-in route plugins, see [posting controls](posting.md) and [Stripe Checkout](wallet.md). They enforce the input and output formats for specific actions. A data-enabled request hook receives only the validated workload input, either text or quantity. Response hooks receive only the success acknowledgement. They never receive the payment link.
+
 Use a policy plugin when a named route needs an additional local review. The host configures the socket and verdict contract; a plugin does not give a workload arbitrary access.
 
 **On this page:** [Wire protocol](#wire-protocol)

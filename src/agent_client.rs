@@ -15,6 +15,10 @@ const TEMPLATE: &str = include_str!("agent_client.py");
 struct Operation<'a> {
     method: &'a str,
     approval_required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    approval_conditional: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    operation_id_required: bool,
 }
 
 async fn download(State(app): State<App>, headers: HeaderMap) -> Response {
@@ -51,6 +55,9 @@ async fn download(State(app): State<App>, headers: HeaderMap) -> Response {
                     Operation {
                         method: route.method.as_str(),
                         approval_required: mode == crate::policy::Mode::Approval,
+                        approval_conditional: mode == crate::policy::Mode::Auto
+                            && route.posting.as_ref().is_some_and(|p| p.reviews_unlisted()),
+                        operation_id_required: route.wallet.is_some(),
                     },
                 ))
             })

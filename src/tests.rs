@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "action_tests.rs"]
+mod actions;
 #[path = "agent_modes_tests.rs"]
 mod agent_modes;
 #[path = "auto_decision_tests.rs"]

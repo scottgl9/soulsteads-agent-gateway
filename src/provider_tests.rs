@@ -320,6 +320,15 @@ pub(crate) async fn serve_tls_fixture(
         "localhost".into(),
         "issuer.example.com".into(),
         "providers.example.com".into(),
+        "api.stripe.com".into(),
+        "graph.facebook.com".into(),
+        "graph.instagram.com".into(),
+        "api.linkedin.com".into(),
+        "api.x.com".into(),
+        "api.github.com".into(),
+        "devteam.atlassian.net".into(),
+        "slack.com".into(),
+        "mastodon.social".into(),
     ])
     .unwrap();
     let server_config = ServerConfig::builder_with_provider(Arc::new(
