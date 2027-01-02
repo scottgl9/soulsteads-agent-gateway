@@ -1222,12 +1222,33 @@ async fn forward(
         }
     };
     let compare = || {
+        if plan.is_none_or(|p| p.shadow.is_none()) {
+            return;
+        }
+        // The original request can finish before the comparison is polled.
+        let gateway = app.clone();
+        let permit = browser_route.clone();
+        let proof = identity.clone();
+        let expected = caller.clone();
+        let route = route_name.to_owned();
         app.decision_settings.compare(
             &decision,
             (&caller, route_name),
             &payload,
             review_required,
             approval_id.is_some(),
+            move || {
+                permit
+                    .as_ref()
+                    .is_none_or(|p| p.require(&gateway, proof.as_ref()).is_ok())
+                    && proof
+                        .as_ref()
+                        .is_none_or(|id| id.require(&expected).is_ok())
+                    && gateway
+                        .authorize_route(fp, &route)
+                        .is_ok_and(|name| name == expected)
+                    && gateway.mode(&expected, &route) == mode
+            },
         )
     };
     if let Some(connected) = connected {

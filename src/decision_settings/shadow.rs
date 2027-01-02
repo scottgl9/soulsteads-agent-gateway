@@ -53,6 +53,7 @@ impl Settings {
         body: &axum::body::Bytes,
         reviewed: bool,
         approved: bool,
+        authorized: impl Fn() -> bool + Send + Sync + 'static,
     ) {
         let (agent, route) = scope;
         let Some((id, screen)) = active.plan(agent, route).and_then(|p| p.shadow.as_ref()) else {
@@ -83,19 +84,25 @@ impl Settings {
             let Ok(current) = settings.snapshot() else {
                 return;
             };
-            if current.revision() != row.revision {
+            if current.revision() != row.revision || !authorized() {
                 return;
             }
             let result = tokio::time::timeout(
                 std::time::Duration::from_millis(750),
-                evaluate(&current, screen, body),
+                evaluate(&current, screen, body, || {
+                    authorized()
+                        && settings
+                            .snapshot()
+                            .is_ok_and(|now| now.revision() == row.revision)
+                }),
             )
             .await;
             row.elapsed_ms = started.elapsed().as_millis();
             row.candidate = result.unwrap_or(Verdict::Unavailable).label();
-            if settings
-                .snapshot()
-                .is_ok_and(|now| now.revision() == row.revision)
+            if authorized()
+                && settings
+                    .snapshot()
+                    .is_ok_and(|now| now.revision() == row.revision)
             {
                 settings.monitor.push(row);
             }
@@ -103,7 +110,12 @@ impl Settings {
     }
 }
 
-async fn evaluate(active: &Active, screen: Screening, mut body: axum::body::Bytes) -> Verdict {
+async fn evaluate(
+    active: &Active,
+    screen: Screening,
+    mut body: axum::body::Bytes,
+    permitted: impl FnOnce() -> bool,
+) -> Verdict {
     let local = screen.pii.map_or(Ok(Verdict::Clear), |action| {
         decision::scan(action, &mut body)
     });
@@ -119,6 +131,10 @@ async fn evaluate(active: &Active, screen: Screening, mut body: axum::body::Byte
     let Ok(text) = std::str::from_utf8(&body) else {
         return Verdict::Unavailable;
     };
+    // The bounded local scan may have outlived the original authority.
+    if !permitted() {
+        return Verdict::Unavailable;
+    }
     let verdict = model.content("outbound", text, &screen.questions).await;
     match verdict {
         Verdict::Clear | Verdict::Audit if local != Verdict::Clear => local,
