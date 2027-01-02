@@ -793,6 +793,9 @@ async fn forward(
     {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    if let Some(controls) = &route.consequential {
+        controls.check_payment(&payload)?;
+    }
     let post = route
         .posting
         .as_ref()
@@ -1266,7 +1269,7 @@ fn admit_dispatch(
             }
             let id = approval_id.ok_or(StatusCode::FORBIDDEN)?;
             approvals.check_approvers(id, store, &tx)?;
-            controls.charge(&tx, action.route)?;
+            controls.charge(&tx, action.route, action.body)?;
         }
         let route = &app.routes[action.route];
         if route.consequential.is_none()

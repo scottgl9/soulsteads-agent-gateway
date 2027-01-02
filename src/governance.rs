@@ -1,3 +1,4 @@
+mod spending;
 use crate::{App, audit, error_response, no_store, operators::Role};
 use axum::{
     Extension, Json, Router,
@@ -16,6 +17,12 @@ pub(crate) struct Consequential {
     pub(crate) account: String,
     operation_daily_limit: u32,
     account_daily_limit: u32,
+    #[serde(
+        default,
+        deserialize_with = "crate::data_policy::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    spending: Option<spending::Spending>,
 }
 
 pub(crate) fn usage_day(tx: &rusqlite::Transaction<'_>) -> Result<u64, StatusCode> {
@@ -36,6 +43,9 @@ pub(crate) fn usage_day(tx: &rusqlite::Transaction<'_>) -> Result<u64, StatusCod
 
 impl Consequential {
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if let Some(spending) = &self.spending {
+            spending.validate()?;
+        }
         if !crate::valid_name(&self.account)
             || !(1..=1_000_000).contains(&self.operation_daily_limit)
             || !(1..=1_000_000).contains(&self.account_daily_limit)
@@ -55,6 +65,7 @@ impl Consequential {
         &self,
         tx: &rusqlite::Transaction<'_>,
         route: &str,
+        body: &[u8],
     ) -> Result<(), StatusCode> {
         let day = usage_day(tx)?;
         let (account_used, operation_used): (u32, u32) = tx
@@ -76,6 +87,9 @@ impl Consequential {
             params![day, self.account, route],
         )
         .map_err(internal)?;
+        if let Some(spending) = &self.spending {
+            spending.reserve(tx, &self.account, day, body)?;
+        }
         Ok(())
     }
 }
@@ -86,6 +100,10 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), &'static str> {
             kind TEXT NOT NULL CHECK(kind IN ('workload','operator')),
             identity TEXT NOT NULL,
             PRIMARY KEY(kind,identity)
+        );
+        CREATE TABLE IF NOT EXISTS spend_usage (
+            day INTEGER NOT NULL,account TEXT NOT NULL,currency TEXT NOT NULL,
+            spent INTEGER NOT NULL CHECK(spent>0),PRIMARY KEY(day,account)
         );
         CREATE TABLE IF NOT EXISTS operation_usage (
             day INTEGER NOT NULL,
