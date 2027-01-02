@@ -785,9 +785,19 @@ async fn held_sensitive_reads_require_current_authority_even_without_inbound_que
         let service = Router::new().fallback(any(move || {
             let (seen, resume) = (seen.clone(), resume.clone());
             async move {
-                seen.notify_one();
-                resume.notified().await;
-                Json(json!({"ok":true}))
+                // Admission protects response headers. A read body can remain
+                // pending after that lock is released and policy edits resume.
+                let stream = futures_util::stream::once(async move {
+                    seen.notify_one();
+                    resume.notified().await;
+                    Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(
+                        br#"{"ok":true}"#,
+                    ))
+                });
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    Body::from_stream(stream),
+                )
             }
         }));
         let held = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
